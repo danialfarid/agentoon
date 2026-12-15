@@ -1,0 +1,10 @@
+description: Project symbol navigation
+prompt: ""
+single_project: true
+fixed_tools:
+  - initial_instructions
+  - get_symbols_overview
+  - find_symbol
+  - find_referencing_symbols
+  - find_implementations
+  - search_for_pattern

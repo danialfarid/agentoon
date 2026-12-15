@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentoon"
+version = "0.1.0"
+description = "Run task trees with scoped package memory through Codex, Claude Code or TermDeck"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.12,<4", "lizard>=1.26.1,<2", "mcp>=2.3,<3", "psutil>=7,<8", "pydantic>=2.11,<3"]
+
+[project.urls]
+Repository = "https://github.com/danialfarid/agentoon"
+
+[project.scripts]
+agentoon = "agentoon.cli:main"
+
+[tool.setuptools]
+packages = ["agentoon"]
+
+[tool.setuptools.package-data]
+agentoon = ["defaults.toml", "coding-standards.md", "worker.md", "operations.md", "*.yml"]
+
+[tool.ruff]
+line-length = 105

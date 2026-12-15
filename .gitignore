@@ -1,0 +1,14 @@
+.venv/
+*.egg-info/
+__pycache__/
+build/
+dist/
+.ruff_cache/
+.agentoon.lock
+.agentoon/
+.env
+.env.*
+.DS_Store
+tasks/
+agentoon-prompts-*.jsonl
+project-map.md
