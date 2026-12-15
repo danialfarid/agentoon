@@ -60,18 +60,12 @@ class Runner:
         )
         blocks = [shared, context.project_knowledge]
         if context.kind == "ops":
-            from agentoon.ops import Operations
-
-            ops = self.project.checked(Path(".agentoon/ops"))
-            return "\n\n".join(filter(None, [*blocks, Operations.guidance(),
-                                             self.project.notes([ops], ("knowledge.md", "memory.md")), context.memory]))
+            return "\n\n".join(filter(None, [*blocks, context.role_guidance, context.knowledge, context.memory]))
         if context.kind == "code":
             blocks.append("Inspect callers, implement and verify the assignment. Return unresolved decisions to the owner. "
                           "Report files, checks and issues. " +
                           ("Edit only requested source files." if self.write else "Read only. Propose edits."))
-            standards = self.project.root / "coding-standards.md"
-            if standards.is_file():
-                blocks.append(self.project.read(standards))
+            blocks.append(context.role_guidance)
             if self.debug:
                 blocks.append("Use mcp-debugger only within the authorized debugging scope.")
         elif context.kind == "domain":
@@ -140,7 +134,8 @@ class Runner:
                  else self.route(task, context, preview=True))
         await Providers.direct(self.project.root, route, self.prompt(context), self.write and context.kind == "code",
                                self.code_tools(context, task), native_memory=self.project.config.native_memory, preview=True,
-                               settings=self.project.config.prompt, context_prefix=self.context_prefix(task, context))
+                               settings=self.project.config.prompt, context_prefix=self.context_prefix(task, context),
+                               cache_scope=context.cache_scope)
 
     async def ask(self, task: Path, reply: Path, results: dict[str, str] | None = None, final: bool = False) -> Plan | Result:
         async with self.slots:
@@ -168,12 +163,13 @@ class Runner:
                         self.project.root, task, route, prompt, allow_edits, reply, tools, session, native_memory,
                         self.project.verbose, settings=self.project.config.prompt, deck=self.deck,
                         label=self.project.task_label(task, context.packages),
-                        executable=self.project.config.tools.termdeck, context_prefix=prefix,
+                        executable=self.project.config.tools.termdeck, context_prefix=prefix, cache_scope=context.cache_scope,
                     )
                 else:
                     text = await Providers.direct(
                         self.project.root, route, prompt, allow_edits, tools, session, native_memory,
                         self.project.verbose, settings=self.project.config.prompt, context_prefix=prefix,
+                        cache_scope=context.cache_scope,
                     )
                     if session:
                         Workspace.save(task / SESSION, session.model_dump_json())

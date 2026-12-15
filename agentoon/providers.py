@@ -113,9 +113,10 @@ class Providers:
     async def direct(root: Path, route: Route, prompt: str, write: bool, tools: CodeTools | None = None,
                      session: DomainSession | None = None, native_memory: bool = False,
                      verbose: bool = False, preview: bool = False, settings: Prompt | None = None,
-                     *, trace_file: bool = False, full_access: bool = False, context_prefix: str = "") -> str:
+                     *, trace_file: bool = False, full_access: bool = False, context_prefix: str = "",
+                     cache_scope: tuple[str, ...] = ()) -> str:
         trace = PromptTrace(route.provider, preview, settings, tool_free=tools is None, trace_file=trace_file,
-                            context_prefix=context_prefix, project=root)
+                            context_prefix=context_prefix, project=root, cache_scope=cache_scope)
         async with trace.listen(verbose or preview) as endpoint:
             env = os.environ.copy()
             if endpoint and route.provider == "claude":
@@ -208,13 +209,13 @@ class TermDeck:
     async def run(cls, root: Path, task: Path, route: Route, prompt: str, write: bool, reply: Path, tools: CodeTools | None = None,
                   session: DomainSession | None = None, native_memory: bool = False, verbose: bool = False,
                   settings: Prompt | None = None, *, deck: Deck | None = None, executable: str | None = None,
-                  label: TaskLabel, context_prefix: str = "") -> str:
+                  label: TaskLabel, context_prefix: str = "", cache_scope: tuple[str, ...] = ()) -> str:
         pending = reply.parent / ".termdeck.json"
         record = reply.with_suffix(".agent.json")
         resume = pending.exists()
         trace = PromptTrace(route.provider, settings=None if resume else settings,
                             tool_free=tools is None, trace_file=deck is not None,
-                            context_prefix="" if resume else context_prefix, project=root)
+                            context_prefix="" if resume else context_prefix, project=root, cache_scope=cache_scope)
         async with cls.client(deck.port if deck else None, executable) as client, trace.listen(verbose and not resume) as endpoint:
             if resume:
                 receipt = json.loads(pending.read_text(encoding="utf-8"))

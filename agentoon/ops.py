@@ -27,9 +27,12 @@ class Operations:
         return Path.home() / ".config/agentoon"
 
     @classmethod
-    def guidance(cls) -> str:
+    def guidance(cls, sources: list[Path] | None = None) -> str:
         paths = [Path(__file__).with_name("operations.md"), cls.config_directory() / "ops/knowledge.md"]
-        return "\n\n".join(path.read_text().strip() for path in paths if path.is_file())
+        selected = [path for path in paths if path.is_file()]
+        if sources is not None:
+            sources.extend(selected)
+        return "\n\n".join(path.read_text().strip() for path in selected)
 
     def __init__(self, project: Workspace, task: str, write: bool) -> None:
         top = project.top_task(project.task(task))

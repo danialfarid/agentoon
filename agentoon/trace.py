@@ -28,10 +28,11 @@ class PromptTrace:
 
     def __init__(self, provider: Provider, preview: bool = False, settings: Prompt | None = None,
                  *, tool_free: bool = False, trace_file: bool = False, context_prefix: str = "",
-                 project: Path | None = None) -> None:
+                 project: Path | None = None, cache_scope: tuple[str, ...] = ()) -> None:
         self.filter = PromptFilter(settings, tool_free=tool_free)
-        self.cache_project = (
-            project.resolve().as_uri() if provider == "codex" and project and context_prefix
+        self.cache_namespace = (
+            uuid5(NAMESPACE_URL, json.dumps(["agentoon", project.resolve().as_uri(), *cache_scope]))
+            if provider == "codex" and project and context_prefix and cache_scope
             and (settings is None or settings.codex_shared_cache) else None
         )
         self.context_prefix = context_prefix
@@ -68,8 +69,8 @@ class PromptTrace:
             before = len(body)
             if self.context_prefix:
                 self.filter.prepend_context(self.provider, data, self.context_prefix)
-            if self.cache_project:
-                identifier = str(uuid5(NAMESPACE_URL, f"agentoon:{self.cache_project}:{data['model']}"))
+            if self.cache_namespace:
+                identifier = str(uuid5(self.cache_namespace, data["model"]))
                 data["prompt_cache_key"] = identifier
                 headers = {k: v for k, v in headers.items() if k.lower() != "session-id"}
                 headers["session-id"] = identifier
@@ -83,7 +84,7 @@ class PromptTrace:
                 if self.context_prefix:
                     prefix = self.context_prefix.encode()
                     record.update(context_bytes=len(prefix), context_sha256=hashlib.sha256(prefix).hexdigest())
-                if self.cache_project:
+                if self.cache_namespace:
                     record["cache_scope"] = hashlib.sha256(identifier.encode()).hexdigest()[:12]
                 print(self.secret.sub("[redacted]", json.dumps(record, ensure_ascii=False)),
                       file=self.output or sys.stderr, flush=True)

@@ -88,6 +88,8 @@ class Context:
     knowledge: str = ""
     project_knowledge: str = ""
     route: Route | None = None
+    role_guidance: str = ""
+    cache_scope: tuple[str, ...] = ()
 
 
 class Workspace:
@@ -382,12 +384,16 @@ class Workspace:
             return Assignment(model=scope.model, effort=scope.effort)
         return None
 
-    def notes(self, folders: list[Path], names: tuple[str, ...]) -> str:
+    def notes(self, folders: list[Path], names: tuple[str, ...], sources: list[Path] | None = None) -> str:
         blocks: list[str] = []
         for folder in folders:
             for name in names:
                 path = self.memory_path(folder, name)
-                if path.is_file() and (content := self.read(path)):
+                if not path.is_file():
+                    continue
+                if sources is not None:
+                    sources.append(path)
+                if content := self.read(path):
                     blocks.append(f"[{path.relative_to(self.root)}]\n{content}")
         return "\n\n".join(blocks)
 
@@ -450,25 +456,44 @@ class Workspace:
         choice = Choice(agents=agents)
         if assignment:
             choice.model, choice.effort = assignment.model, assignment.effort
+        sources = [Path(__file__).with_name("worker.md")]
+        project_knowledge = self.notes([self.root], (KNOWLEDGE,), sources)
+        role_guidance = ""
+        scope_owner = owner
+        if kind == "code":
+            standards = self.root / "coding-standards.md"
+            if standards.is_file():
+                sources.append(standards)
+                role_guidance = self.read(standards)
+        if kind == "ops":
+            from agentoon.ops import Operations
+
+            scope_owner = self.checked(Path(".agentoon/ops"))
+            role_guidance = Operations.guidance(sources)
         knowledge = ""
         recent = ""
         if kind in {"domain", "code"} and domains:
-            knowledge = self.notes(self.ancestry(domains[0])[1:], (KNOWLEDGE,))
+            scope_owner = domains[0]
+            knowledge = self.notes(self.ancestry(domains[0])[1:], (KNOWLEDGE,), sources)
             if kind == "domain":
-                recent = self.notes(domains, (MEMORY,))
+                recent = self.notes(domains, (MEMORY,), sources)
         elif kind == "task" and owner != self.root:
-            knowledge = self.notes(self.ancestry(owner)[1:], (KNOWLEDGE,))
-        scopes = [task] if kind == "ops" else task_dirs
+            knowledge = self.notes(self.ancestry(owner)[1:], (KNOWLEDGE,), sources)
+        elif kind == "ops":
+            knowledge = self.notes([scope_owner], (KNOWLEDGE, MEMORY), sources)
+        shared_notes = "" if kind == "ops" else self.notes([task_dirs[0]], (KNOWLEDGE, MEMORY), sources)
+        scopes = [task] if kind == "ops" else task_dirs[1:]
         task_notes = self.notes(scopes, (KNOWLEDGE, MEMORY))
         goal = self.read(task / GOAL)
         for folder in scopes:
-            if folder == task_dirs[0]:
-                continue
             _, requirements = self.task_description(folder)
             if requirements and requirements != goal:
                 task_notes += f"\n\n[{folder.relative_to(self.root)}/{DESCRIPTION}]\n{requirements}"
         if not goal:
             raise ValueError(f"Empty goal in {task}")
-        return Context(kind, choice, packages, "\n\n".join(filter(None, (recent, task_notes))), goal,
-                       knowledge=knowledge, project_knowledge=self.notes([self.root], (KNOWLEDGE,)),
-                       route=assignment.route if assignment else None)
+        owners = [scope_owner, *sorted(domains)] if kind == "task" else [scope_owner]
+        cache_scope = (kind, *(f"owner:{path.relative_to(self.root)}" for path in owners),
+                       *(f"file:{path}" for path in sources))
+        return Context(kind, choice, packages, "\n\n".join(filter(None, (recent, shared_notes, task_notes))), goal,
+                       knowledge=knowledge, project_knowledge=project_knowledge, role_guidance=role_guidance,
+                       route=assignment.route if assignment else None, cache_scope=cache_scope)
