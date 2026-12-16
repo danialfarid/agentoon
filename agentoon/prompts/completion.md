@@ -1,0 +1,1 @@
+Call finish_work with a nonblank answer string covering outcome, evidence, checks and blockers. Optional memory is a string. Correct rejected submissions and retry. After a successful finish_work or submit_plan stop immediately. Never send a terminal answer or JSON.

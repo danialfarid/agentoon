@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import fcntl
 import json
 import sys
 from pathlib import Path
@@ -12,7 +11,7 @@ from agentoon.deck import Deck
 from agentoon.digestion import Digester
 from agentoon.responses import Plan
 from agentoon.runner import Runner
-from agentoon.workspace import Workspace
+from agentoon.workspace import GOAL, Workspace
 
 
 class CommandLine:
@@ -58,8 +57,15 @@ class CommandLine:
         finish.add_argument("summary")
         ops = commands.add_parser("ops", help="Serve Ops over MCP stdio or call one operation with JSON stdin")
         ops.add_argument("--task", required=True)
+        ops.add_argument("--completion", help=argparse.SUPPRESS)
+        ops.add_argument("--interactive", action="store_true")
         ops.add_argument("--write", action="store_true", help="Allow jobs, reservations, files and configured hosts")
         ops.add_argument("operation", nargs="?")
+        commands.add_parser("memory-stats", help="Show per-scope memory sizes, limits and history")
+        commands.add_parser("prompts", help="Show the editable Agentoon prompt directory")
+        board = commands.add_parser("board", help="Open the local project task board")
+        board.add_argument("--port", type=int, default=8540)
+        board.add_argument("--termdeck-port", type=int)
         levels = commands.add_parser("levels", help="Show allowed agents and source metrics")
         levels.add_argument("folder")
         for action in ("package", "task"):
@@ -71,8 +77,8 @@ class CommandLine:
                 CommandLine.add_routing(create)
                 create.add_argument("--description", help="Action and subject for tabs and map (one line, up to "
                                                           "120 characters; required for nested tasks)")
-                create.add_argument("--requirements", default="", help="Separate Markdown requirements for desc.md")
-                create.add_argument("--kind", choices=("task", "domain", "code", "ops"))
+                create.add_argument("--requirements", default="", help="Separate Markdown requirements for task.yaml")
+                create.add_argument("--kind", choices=("task", "domain", "code", "ops", "reader"))
                 create.add_argument("goal", help="Goal text, or - to read from stdin")
                 create.add_argument("--package", dest="packages", action="append")
         for action in ("show", "run", "resume", "follow-up"):
@@ -91,10 +97,26 @@ class CommandLine:
         deck = Deck(project.root, full_access=options.permission == "full-access")
         runner = Runner(project, write=options.write, deck=deck)
         scope = Scope(kind="task", model=options.model, effort=options.effort)
-        project.validate_choice(task, scope)
+        project.termdeck_port = deck.port
         await deck.start(project, task, scope)
         result = await runner.run(task, "run")
         print(result.answer)
+
+    @staticmethod
+    def delegation_turn(project: Workspace, task: Path, plan: Plan) -> str:
+        if len(plan.children) == 1 and (step := plan.children[0]).follow_up:
+            folder = task / step.target
+            turns = project.checked(folder.relative_to(project.root) / ".turns")
+            pending = [
+                turn.name for turn in turns.glob("*") if not turn.is_symlink() and turn.is_dir()
+                and (turn / GOAL).is_file() and not (turn / "result.json").exists()
+                and project.read(turn / GOAL) == step.goal
+            ]
+            if len(pending) > 1:
+                raise ValueError("Multiple unfinished turns match the same follow-up")
+            if pending:
+                return pending[0]
+        return uuid4().hex
 
     @staticmethod
     async def delegate(project: Workspace, task: Path, options: argparse.Namespace) -> None:
@@ -107,23 +129,29 @@ class CommandLine:
             from agentoon.project_map import ProjectMap
 
             directory = runner.project.directory(task)
-            directory.update(overview=ProjectMap(runner.project).overview(), routing=runner.routing())
+            directory.update(overview=ProjectMap(runner.project).overview(current=task), routing=runner.routing())
             print(json.dumps(directory, ensure_ascii=False))
             return
         data = json.load(sys.stdin)
         top = project.top_task(task)
-        with (top / ".agentoon.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with runner.report_activity(task):
             plan = runner.validate_response(task, context, data, first=False, final=False, delegate=True)
             if not isinstance(plan, Plan) or plan.memory:
                 raise ValueError("Provide only an approved children plan on stdin")
             await deck.connect()
+            project.save(task / ".coordinator.json", json.dumps({"session_id": deck.session}))
             project.mark(top, "active")
-            answers = await runner.dispatch(task, plan, uuid4().hex)
+            answers = await runner.dispatch(task, plan, CommandLine.delegation_turn(project, task, plan))
+            project.save(task / ".progress", "Reviewing child results")
             print(json.dumps(answers, ensure_ascii=False))
 
     @staticmethod
     def execute(options: argparse.Namespace) -> None:
+        if options.action == "prompts":
+            from agentoon.instructions import Instructions
+
+            print(Instructions.directory)
+            return
         if options.action == "init":
             Workspace.initialize(options.root)
             return
@@ -133,10 +161,18 @@ class CommandLine:
             print(asyncio.run(Deck(options.root, options.port).register()))
             return
         project = Workspace(options.root, verbose=getattr(options, "verbose", False))
+        if options.action == "memory-stats":
+            print(json.dumps(Digester(project).statistics(), ensure_ascii=False))
+            return
+        if options.action == "board":
+            from agentoon.board import Board
+
+            Board(project, options.termdeck_port).serve(options.port)
+            return
         if options.action == "ops":
             from agentoon.ops import Operations
 
-            Operations(project, options.task, options.write).execute(options.operation)
+            Operations(project, options.task, options.write).execute(options.operation, options.interactive, options.completion)
             return
         if options.action in {"map", "tasks"}:
             from agentoon.project_map import ProjectMap
@@ -163,8 +199,10 @@ class CommandLine:
             return
         if options.action == "package":
             scope = Scope(agents=options.agents)
+            available = project.config.fresh_available(project.termdeck_port) if scope.agents else {}
             for agent in scope.agents or []:
-                project.config.named_model(agent)
+                if agent not in available:
+                    project.config.named_model(agent)
             project.create_scope(project.package(options.name), scope)
             return
         task = project.task(options.name)
@@ -192,6 +230,10 @@ class CommandLine:
                           packages=options.packages, description=options.description)
             project.create_scope(task, scope, goal, requirements=options.requirements)
             return
+        if options.action == "run":
+            from agentoon.board import Board
+
+            Board.prepare_launch(project, task)
         runner = Runner(project, options.write, options.debug)
         if options.action == "show":
             if options.original:

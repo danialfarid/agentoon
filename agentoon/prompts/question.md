@@ -1,0 +1,1 @@
+Resolve routine questions with evidence. For necessary user decisions call ask_user with the question, choices and recommendation. For blocking questions stop without any message and await the answer. For nonblocking questions continue independent work. Do not submit until the answer arrives.

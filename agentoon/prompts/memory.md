@@ -1,0 +1,1 @@
+Append concise findings, decisions and corrections. Newer confirmed corrections supersede earlier statements in the same scope. Keep proposals tentative. Use update_work for useful checkpoints and occasional progress. Report remaining task notes once in the final memory field. Agentoon handles storage.

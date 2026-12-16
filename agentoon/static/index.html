@@ -1,0 +1,17 @@
+<link rel="stylesheet" href="/board.css">
+<link rel="stylesheet" href="/chat.css">
+<span id="connection"></span>
+<div id="project-picker" class="header-picker-field"><button type="button" id="project-current" class="header-picker-label"></button><button type="button" id="project-select" class="header-picker-chevron" aria-label="Choose project" aria-haspopup="listbox" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button><div id="project-menu" class="header-picker-menu" hidden></div></div>
+<nav id="domain-navigation" aria-label="Domain navigation"><span aria-hidden="true">›</span><span id="domain-crumbs"></span><div class="header-picker-field"><button type="button" id="domain-current" class="header-picker-label">All</button><button type="button" id="domain-select" class="header-picker-chevron" aria-label="Choose domain" aria-haspopup="listbox" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button><div id="domain-menu" class="header-picker-menu" hidden></div></div></nav>
+<div id="header-add" class="header-picker-field"><button type="button" id="header-add-btn" aria-label="Add" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button><div id="header-add-menu" class="header-picker-menu" hidden><button type="button" id="header-new-task">New task</button><button type="button" id="header-register">Register existing project</button></div></div>
+<button class="reorder-btn" id="history">Memory</button>
+<button class="reorder-btn" id="workspace" type="button">TermDeck</button>
+<div id="error" role="alert"></div>
+<section id="questions" aria-label="Needs attention"></section>
+<dialog id="editor"><form id="form">
+  <div class="heading"><h2 id="dialogTitle"></h2><button type="button" id="close" aria-label="Close">×</button></div>
+  <div id="fields"></div><div role="alert" id="formError"></div>
+  <footer><button class="primary" id="save"></button></footer>
+</form></dialog>
+<script src="/chat.js"></script>
+<script src="/board.js"></script>

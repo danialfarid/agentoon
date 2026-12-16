@@ -24,7 +24,8 @@ from agentoon.config import (
     Text,
 )
 from agentoon.labels import TaskLabel
-from agentoon.task_description import DESCRIPTION, Status, TaskDescription
+from agentoon.memory_log import MemoryLog
+from agentoon.task_description import DESCRIPTION, TICKET, CalendarDate, Size, Status, TaskDescription
 
 KNOWLEDGE = "knowledge.md"
 MEMORY = "memory.md"
@@ -40,6 +41,7 @@ class DomainSession(Schema):
     backend: Text
     native_memory: bool
     session_id: Text = ""
+    coder_permissions: dict[str, bool] | None = None
 
     def bind(self, session_id: str) -> None:
         if not session_id or (self.session_id and self.session_id != session_id):
@@ -52,6 +54,10 @@ ASSIGNMENT = ".assignment.json"
 
 
 class Step(Scope):
+    points: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    impact: int | None = Field(default=None, ge=1, le=5)
+    size: Size | None = None
+    eta_date: CalendarDate | None = None
     name: Annotated[str, Field(pattern="^" + TASK_NAME.pattern + "$")] | None = None
     follow_up: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$",
                                   validation_alias=AliasChoices("follow_up", "follow-up"),
@@ -93,11 +99,13 @@ class Context:
 
 
 class Workspace:
-    def __init__(self, root: Path, verbose: bool = False) -> None:
+    def __init__(self, root: Path, verbose: bool = False, termdeck_port: int | None = None) -> None:
         self.verbose = verbose
         self.root = root.resolve(strict=True)
         self.config = Config.read(self.root)
         self.interactive = False
+        from agentoon.deck import Deck
+        self.termdeck_port = Deck(self.root, termdeck_port).port
 
     @property
     def backend(self) -> Literal["direct", "termdeck"]:
@@ -117,13 +125,15 @@ class Workspace:
         (root / TASKS).mkdir(exist_ok=True)
         standards = root / "coding-standards.md"
         if not standards.exists():
-            Workspace.save(standards, Path(__file__).with_name(standards.name).read_text(encoding="utf-8"))
+            Workspace.save(standards, (Path(__file__).with_name("prompts") / standards.name).read_text(encoding="utf-8"))
         Workspace.create_memory(root)
 
     @staticmethod
     def memory_path(folder: Path, name: str) -> Path:
         current = folder / name
         legacy = folder / LEGACY_NAMES[name]
+        if current.is_symlink() or legacy.is_symlink():
+            raise ValueError(f"Symlinked memory file: {current} or {legacy}")
         if legacy.exists():
             if current.exists():
                 raise ValueError(f"Resolve conflicting memory files: {current} and {legacy}")
@@ -134,8 +144,14 @@ class Workspace:
     def create_memory(folder: Path) -> None:
         for name in (KNOWLEDGE, MEMORY):
             path = Workspace.memory_path(folder, name)
-            if not path.exists():
-                path.touch(exist_ok=False)
+            try:
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+            except FileExistsError:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"Invalid memory file: {path}")
+            else:
+                os.close(descriptor)
+            Workspace.memory_path(folder, name)
 
     def checked(self, relative: Path) -> Path:
         if relative.is_absolute() or ".." in relative.parts:
@@ -200,31 +216,96 @@ class Workspace:
         return folder
 
     def task_description(self, task: Path) -> tuple[TaskDescription | None, str]:
+        ticket = self.checked((task / TICKET).relative_to(self.root))
+        if ticket.is_symlink():
+            raise ValueError(f"Symlinked ticket: {ticket}")
+        if ticket.exists():
+            if not ticket.is_file():
+                raise ValueError(f"Invalid ticket: {ticket}")
+            return TaskDescription.parse_yaml(ticket.read_text(encoding="utf-8"), ticket), ""
         path = task / DESCRIPTION
         if not path.is_file():
             return None, ""
         return TaskDescription.parse(self.read(path), path)
 
-    def mark(self, task: Path, status: Status) -> None:
-        path = self.checked((task / DESCRIPTION).relative_to(self.root))
-        if path.is_file():
-            text = path.read_text(encoding="utf-8")
-            updated = TaskDescription.changed(text, path, status)
-            if updated != text:
-                self.save(path, updated)
-        elif status == "active" and (task / "result.json").exists():
-            self.save(path, TaskDescription.initial(status))
+    def save_task_description(self, task: Path, plan: TaskDescription, body: str) -> Path:
+        ticket = self.checked((task / TICKET).relative_to(self.root))
+        if ticket.is_symlink():
+            raise ValueError(f"Symlinked ticket: {ticket}")
+        legacy_goal = self.read(task / GOAL) if (task / GOAL).is_file() else ""
+        brief, requirements = plan.sections(body, legacy_goal)
+        values = plan.model_dump()
+        values.update(title=plan.title or self.description(task) or task.name,
+                      description=brief, requirements=requirements)
+        self.save(ticket, TaskDescription.model_validate(values).render_yaml())
+        return ticket
+
+    def migrate_task(self, folder: Path, *, priority: int = 3) -> Path:
+        folder = self.checked(folder.relative_to(self.root))
+        base = self.task_base(folder)
+        if (not base or folder == base or not folder.is_dir() or self.archived(folder)
+                or not all(TASK_NAME.fullmatch(part) for part in folder.relative_to(base).parts)):
+            raise ValueError("Expected an existing unarchived task")
+        ticket = self.checked((folder / TICKET).relative_to(self.root))
+        with self.checked((folder / ".state.lock").relative_to(self.root)).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            plan, body = self.task_description(folder)
+            if ticket.exists():
+                return ticket
+            legacy = folder / DESCRIPTION if (folder / DESCRIPTION).is_file() else folder / GOAL
+            if not legacy.is_file():
+                raise ValueError("Expected an existing task ticket or assignment")
+            stamp = legacy.stat()
+            plan = plan or TaskDescription(status="auto")
+            values = plan.model_dump()
+            values["priority"] = priority
+            if values["size"] is None and values["points"] is not None:
+                points = values["points"]
+                values["size"] = "XS" if points <= 1 else "S" if points <= 2 else "M" if points <= 3 else "L" if points <= 5 else "XL"
+            result = self.save_task_description(folder, TaskDescription.model_validate(values), body)
+            os.utime(result, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return result
+
+    def mark(self, task: Path, status: Status, *, locked: bool = False) -> None:
+        if not locked:
+            with self.checked((task / ".state.lock").relative_to(self.root)).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.mark(task, status, locked=True)
+            return
+        plan, body = self.task_description(task)
+        if plan and plan.status != status:
+            self.save_task_description(task, TaskDescription.model_validate({**plan.model_dump(), "status": status}), body)
+        elif not plan:
+            self.save_task_description(task, TaskDescription(status=status), "")
 
     def package(self, name: str) -> Path:
+        if name.startswith("@"):
+            self.source_root(name)
+            return self.checked(Path(".agentoon/sources") / name[1:])
         path = self.checked(Path(name))
         if self.task_base(path) or not path.is_dir():
             raise ValueError(f"Expected a package directory in the project: {name}")
         return path
 
+    def source_root(self, name: str) -> Path:
+        if not name.startswith("@"):
+            return self.package(name)
+        sibling = name[1:]
+        if sibling not in self.config.tools.sibling_sources:
+            raise ValueError(f"Unlisted sibling source: {name}")
+        source = self.root.parent / sibling
+        if source.resolve() != source or source == self.root or not source.is_dir():
+            raise ValueError(f"Expected a sibling checkout: {source}")
+        return source
+
     def task_scope(self, task: Path) -> Scope:
         return Scope.model_validate(tomllib.loads(self.read(task / CONFIG)))
 
     def description(self, folder: Path) -> str:
+        if self.task_base(folder) and ((folder / DESCRIPTION).is_file() or (folder / TICKET).exists() or (folder / TICKET).is_symlink()):
+            plan, _ = self.task_description(folder)
+            if plan and plan.title:
+                return plan.title
         knowledge = self.memory_path(folder, KNOWLEDGE)
         if knowledge.is_file() and not knowledge.is_symlink():
             for line in self.read(knowledge).splitlines():
@@ -234,10 +315,11 @@ class Workspace:
         return ""
 
     def task_label(self, task: Path, packages: list[str]) -> TaskLabel:
-        label = TaskLabel.for_task(self.root, task, packages, self.description(task))
-        if not packages and (task / CONFIG).is_file() and self.task_scope(task).kind == "ops":
-            return TaskLabel("Ops", label.purpose)
-        return label
+        kind, _ = self.task_ownership(task)
+        scopes = [TaskLabel.display_package(name) for name in packages]
+        label = TaskLabel.for_task(self.root, task, scopes, self.description(task))
+        role = kind if task != self.top_task(task) else ""
+        return TaskLabel("Ops" if kind == "ops" else label.scope, label.purpose, role)
 
     def can_resume(self, saved: DomainSession) -> bool:
         backend_matches = saved.backend == self.backend or (self.interactive and saved.backend == "direct")
@@ -258,10 +340,17 @@ class Workspace:
             raise ValueError("Follow-ups use the original domain, model and effort")
         previous = self.checked((parent / scope.follow_up).relative_to(self.root))
         if not (previous / "result.json").is_file() or not (previous / SESSION).is_file():
-            raise ValueError(f"Unknown or unfinished domain agent: {scope.follow_up}")
+            raise ValueError(f"Unknown or unfinished worker: {scope.follow_up}")
         if (previous / ".follow-up").exists():
             raise ValueError(f"Resume the pending follow-up to {scope.follow_up} first")
         saved = self.session(previous)
+        kind, packages = self.task_ownership(previous)
+        if kind == "code":
+            if (not saved.coder_permissions or self.task_ownership(parent) != ("domain", [saved.package])
+                    or packages != [saved.package] or self.context(previous).route != saved.route):
+                raise ValueError("Coder follow-ups require the original owning domain and route")
+        elif kind != "domain" or saved.coder_permissions is not None:
+            raise ValueError("Unknown worker role for follow-up")
         if scope.packages is not None and scope.packages != [saved.package]:
             raise ValueError("A follow-up must use the original domain")
         return saved.package
@@ -273,6 +362,9 @@ class Workspace:
             folder = Path(directory)
             if folder.name == TASKS and folder == self.task_base(folder):
                 folders[:] = [name for name in folders if name.casefold() != "archive"]
+            if self.task_base(folder) and TICKET in folders:
+                folders.remove(TICKET)
+                files.append(TICKET)
             yield folder, files
 
     def directory(self, caller: Path, *, paths: bool = True) -> dict[str, object]:
@@ -280,14 +372,18 @@ class Workspace:
         tasks: list[str] = []
         agents: list[str] = []
         allowed: dict[str, list[str]] = {}
-        available = self.config.available()
+        from agentoon.model_catalog import latest_by_family
+
+        available = self.config.fresh_available(self.termdeck_port)
         base = self.task_base(caller) or self.root / TASKS
-        if pool := self.allowed_agents(base):
-            allowed[TASKS] = [model for model in available if self.config.allowed(model, pool)]
+        if (pool := self.allowed_agents(base)) is not None:
+            allowed[TASKS] = [model for model in available if self.config.fresh_allowed(model, pool, available)]
         for folder, files in self.folders():
             if base := self.task_base(folder):
-                if base == folder or GOAL not in files:
+                if base == folder or (GOAL not in files and DESCRIPTION not in files and TICKET not in files):
                     continue
+                if TICKET in files:
+                    self.task_description(folder)
                 if paths:
                     tasks.append(self.task_name(folder))
                 if folder.parent == caller and SESSION in files and "result.json" in files:
@@ -299,37 +395,66 @@ class Workspace:
                 if paths:
                     domains.append(name)
                 pool = self.allowed_agents(folder)
-                if pool:
-                    allowed[name] = [model for model in available if self.config.allowed(model, pool)]
-        directory: dict[str, object] = {"follow-up": agents, "available": available}
+                if pool is not None:
+                    allowed[name] = [model for model in available if self.config.fresh_allowed(model, pool, available)]
+        for sibling in self.config.tools.sibling_sources:
+            name = "@" + sibling
+            pool = self.allowed_agents(self.checked(Path(".agentoon/sources") / sibling))
+            if pool is not None:
+                allowed[name] = [model for model in available if self.config.fresh_allowed(model, pool, available)]
+        directory: dict[str, object] = {"follow-up": agents, "available": available,
+                                        "latest": latest_by_family(available), "allowed_models": allowed,
+                                        "latest_allowed": {name: latest_by_family({model: available[model] for model in models})
+                                                           for name, models in allowed.items()}}
+        if self.config.tools.sibling_sources:
+            directory["sibling_sources"] = ["@" + name for name in self.config.tools.sibling_sources]
         if paths:
             directory.update(domains=domains, tasks=tasks)
-        if allowed:
-            directory["allowed_models"] = allowed
         return directory
 
-    def create_scope(self, folder: Path, scope: Scope, goal: str | None = None, *, requirements: str = "") -> None:
+    def create_scope(self, folder: Path, scope: Scope, goal: str | None = None, *, requirements: str = "",
+                     plan: TaskDescription | None = None, assignment: Assignment | None = None,
+                     manual_board_task: bool = False) -> None:
         for name in scope.packages or []:
             self.package(name)
         if goal is not None:
             if not goal.strip():
                 raise ValueError("Task goal is empty")
+            if scope.kind == "reader":
+                self.task_settings(folder, scope)
             child = folder != self.top_task(folder)
             if not child and (folder.parent / "archive" / folder.name).exists():
                 raise FileExistsError("An archived task already has this name")
-            if child and not (folder.parent / GOAL).is_file():
+            if child and not ((folder.parent / GOAL).is_file() or (folder.parent / DESCRIPTION).is_file() or (folder.parent / TICKET).is_file()):
                 raise ValueError("Create the parent task first")
-            if child and not isinstance(scope, Step):
+            if manual_board_task and (scope.kind != "task" or plan is None or assignment is not None):
+                raise ValueError("Manual board creation requires a planned task")
+            if child and not isinstance(scope, Step) and not manual_board_task:
                 TaskLabel.validate_child(folder.name, scope.description)
-            assignment = None
-            if child or scope.model is not None or scope.effort is not None:
+            if assignment is not None:
+                if assignment != self.exact_assignment(scope):
+                    raise ValueError("Pinned assignment disagrees with child scope")
+                self.task_settings(folder, scope)
+            elif (child and plan is None) or scope.model is not None or scope.effort is not None:
                 assignment = self.validate_choice(folder, scope)
             if not child:
                 folder.parent.mkdir(exist_ok=True)
             folder.mkdir()
-            description = TaskDescription.initial("active" if isinstance(scope, Step) else "backlog",
-                                                  requirements if requirements.strip() != goal.strip() else "")
-            self.save(folder / DESCRIPTION, description)
+            if isinstance(scope, Step):
+                fields = {key: getattr(scope, key) for key in ("points", "impact", "size", "eta_date") if key in scope.model_fields_set}
+                plan = TaskDescription.model_validate({"status": "active", **fields})
+            initial = plan or TaskDescription(status="backlog")
+            values = initial.model_dump()
+            for key in ("priority", "impact"):
+                if key not in initial.model_fields_set:
+                    values[key] = 3
+            if values["size"] is None and values["points"] is None:
+                values["size"] = "M"
+            values["title"] = scope.description or folder.name
+            values["description"] = goal
+            values["requirements"] = requirements if requirements.strip() != goal.strip() else ""
+            plan = TaskDescription.model_validate(values)
+            self.save_task_description(folder, plan, "")
             if assignment:
                 self.save(folder / ASSIGNMENT, assignment.model_dump_json(exclude_none=True))
             self.save(folder / GOAL, goal.strip() + "\n")
@@ -338,10 +463,10 @@ class Workspace:
         with (folder / CONFIG).open("x", encoding="utf-8") as output:
             output.writelines(line + "\n" for line in lines)
         self.create_memory(folder)
-        if goal is not None and scope.description:
-            self.save_memory(folder, knowledge=f"Description: {scope.description}")
 
     def save_memory(self, folder: Path, memory: str | None = None, knowledge: str | None = None) -> list[str]:
+        if memory is not None:
+            raise ValueError("Memory is append-only")
         changed: list[str] = []
         for name, text in ((KNOWLEDGE, knowledge), (MEMORY, memory)):
             if text is not None:
@@ -351,35 +476,49 @@ class Workspace:
         return changed
 
     def append_memory(self, folder: Path, note: str) -> None:
-        with (self.root / ".agentoon.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.create_memory(folder)
-            path = self.memory_path(folder, MEMORY)
-            existing = self.read(path)
-            lines = existing.splitlines()
-            for line in note.splitlines():
-                if line.strip() and line not in lines:
-                    lines.append(line)
-            updated = "\n".join(lines)
-            if updated != existing:
-                self.save_memory(folder, memory=updated)
+        addition = note.strip()
+        if not addition:
+            return
+        folder = self.checked(folder.relative_to(self.root))
+        if folder.parent == self.root / ".agentoon/sources":
+            folder.mkdir(parents=True, exist_ok=True)
+        self.create_memory(folder)
+        path = self.memory_path(folder, MEMORY)
+        data = ("\n" + addition + "\n").encode("utf-8")
+        descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o666)
+        try:
+            if os.write(descriptor, data) != len(data):
+                raise OSError(f"Short memory append: {path}")
+        finally:
+            os.close(descriptor)
+
+    def memory_log(self, folder: Path) -> MemoryLog:
+        folder = self.checked(folder.relative_to(self.root))
+        return MemoryLog(folder, self.memory_path(folder, MEMORY), self.memory_path(folder, KNOWLEDGE))
 
     def ancestry(self, folder: Path) -> list[Path]:
         return [parent for parent in reversed(folder.parents) if parent.is_relative_to(self.root)] + [folder]
 
     def read(self, path: Path) -> str:
-        return self.checked(path.relative_to(self.root)).read_text(encoding="utf-8").strip()
+        path = self.checked(path.relative_to(self.root))
+        if path.name in (MEMORY, LEGACY_NAMES[MEMORY]):
+            return self.memory_log(path.parent).snapshot().text.strip()
+        return path.read_text(encoding="utf-8").strip()
 
     def allowed_agents(self, folder: Path) -> list[str] | None:
         for parent in reversed(self.ancestry(folder)[1:]):
             path = parent / CONFIG
-            if path.is_file() and (agents := self.task_scope(parent).agents):
+            if path.is_file() and (agents := self.task_scope(parent).agents) is not None:
                 return agents
         return None
 
     def assignment(self, task: Path, scope: Scope) -> Assignment | None:
         if (task / ASSIGNMENT).is_file():
-            return Assignment.model_validate_json(self.read(task / ASSIGNMENT))
+            assignment = Assignment.model_validate_json(self.read(task / ASSIGNMENT))
+            if assignment.route and (assignment.model != f"{assignment.route.provider}:{assignment.route.name}"
+                                     or assignment.effort != assignment.route.effort):
+                raise ValueError("Saved assignment disagrees with its route")
+            return assignment
         if scope.model is not None and scope.effort is not None:
             return Assignment(model=scope.model, effort=scope.effort)
         return None
@@ -398,6 +537,11 @@ class Workspace:
         return "\n\n".join(blocks)
 
     def task_ownership(self, task: Path, local: Scope | None = None) -> tuple[Kind, list[str]]:
+        if (task / TICKET).exists() or (task / TICKET).is_symlink():
+            self.task_description(task)
+        if ((local is None or local.kind is None) and ((task / DESCRIPTION).is_file() or (task / TICKET).is_file())
+                and not (task / GOAL).is_file() and not (task / CONFIG).is_file()):
+            return "task", []
         kind: Kind = "task"
         packages: list[str] = []
         chain = self.task_chain(task)
@@ -416,23 +560,52 @@ class Workspace:
             if kind == "ops" and packages:
                 raise ValueError("Ops workers take a goal without package ownership")
         owner = chain[0].parent
-        if kind in {"domain", "code"} and not packages and owner != self.root:
+        if kind in {"domain", "code", "reader"} and not packages and owner != self.root:
             packages = [str(owner.relative_to(self.root))]
         return kind, packages
 
     def task_settings(self, task: Path, local: Scope) -> tuple[Kind, list[str], list[str] | None]:
         kind, packages = self.task_ownership(task, local)
-        if kind in {"domain", "code"} and packages:
+        if kind == "reader" and len(packages) != 1:
+            raise ValueError("A reader needs exactly one source package")
+        if kind in {"domain", "code", "reader"} and packages:
             agents = self.allowed_agents(self.package(packages[0]))
         else:
             base = self.root / TASKS if kind == "ops" else self.top_task(task).parent
-            agents = local.agents or self.allowed_agents(base)
+            agents = local.agents if local.agents is not None else self.allowed_agents(base)
         return kind, packages, agents
 
-    def validate_choice(self, task: Path, scope: Scope) -> Assignment:
+    def validate_choice(self, task: Path, scope: Scope, available: dict[str, list[str]] | None = None) -> Assignment:
         _, _, agents = self.task_settings(task, scope)
-        route = self.config.select(Choice(model=scope.model, effort=scope.effort, agents=agents))
-        return Assignment(model=f"{route.provider}:{route.name}", effort=route.effort)
+        if available is None:
+            available = self.config.fresh_available(self.termdeck_port)
+        route = self.config.select_fresh(Choice(model=scope.model, effort=scope.effort, agents=agents), available)
+        return Assignment(model=f"{route.provider}:{route.name}", effort=route.effort, route=route)
+
+    @staticmethod
+    def exact_assignment(scope: Scope) -> Assignment:
+        model, effort = scope.explicit()
+        provider, name = model.split(":", 1)
+        route = Route.model_validate({"provider": provider, "name": name, "effort": effort})
+        if not name:
+            raise ValueError("Missing model ID")
+        return Assignment(model=model, effort=effort, route=route)
+
+    def pinned_task_goal(self, task: Path) -> bool:
+        if task == self.top_task(task) or not (task / ASSIGNMENT).is_file():
+            return False
+        parent = task.parent
+        plans = [parent / "plan.json", parent / "follow-up.json"]
+        turns = parent / ".turns"
+        if turns.is_dir() and not turns.is_symlink():
+            plans.extend(path / name for path in turns.iterdir() if path.is_dir() and not path.is_symlink()
+                         for name in ("plan.json", "follow-up.json"))
+        for path in plans:
+            if path.is_file() and not path.is_symlink():
+                plan = json.loads(self.read(path))
+                if any(child.get("name") == task.name for child in plan.get("children", [])):
+                    return True
+        return False
 
     def context(self, task: Path) -> Context:
         task_dirs = self.task_chain(task)
@@ -456,7 +629,7 @@ class Workspace:
         choice = Choice(agents=agents)
         if assignment:
             choice.model, choice.effort = assignment.model, assignment.effort
-        sources = [Path(__file__).with_name("worker.md")]
+        sources = [Path(__file__).with_name("prompts") / "worker.md"]
         project_knowledge = self.notes([self.root], (KNOWLEDGE,), sources)
         role_guidance = ""
         scope_owner = owner
@@ -472,7 +645,9 @@ class Workspace:
             role_guidance = Operations.guidance(sources)
         knowledge = ""
         recent = ""
-        if kind in {"domain", "code"} and domains:
+        if kind == "reader":
+            scope_owner = domains[0]
+        elif kind in {"domain", "code"} and domains:
             scope_owner = domains[0]
             knowledge = self.notes(self.ancestry(domains[0])[1:], (KNOWLEDGE,), sources)
             if kind == "domain":
@@ -481,14 +656,22 @@ class Workspace:
             knowledge = self.notes(self.ancestry(owner)[1:], (KNOWLEDGE,), sources)
         elif kind == "ops":
             knowledge = self.notes([scope_owner], (KNOWLEDGE, MEMORY), sources)
-        shared_notes = "" if kind == "ops" else self.notes([task_dirs[0]], (KNOWLEDGE, MEMORY), sources)
-        scopes = [task] if kind == "ops" else task_dirs[1:]
+        isolated = kind in {"ops", "reader"}
+        shared_notes = "" if isolated else self.notes([task_dirs[0]], (KNOWLEDGE, MEMORY), sources)
+        scopes = [task] if isolated else task_dirs[1:]
         task_notes = self.notes(scopes, (KNOWLEDGE, MEMORY))
-        goal = self.read(task / GOAL)
+        goal = self.read(task / GOAL) if (task / GOAL).is_file() else ""
         for folder in scopes:
-            _, requirements = self.task_description(folder)
-            if requirements and requirements != goal:
-                task_notes += f"\n\n[{folder.relative_to(self.root)}/{DESCRIPTION}]\n{requirements}"
+            plan, body = self.task_description(folder)
+            if not plan:
+                continue
+            brief, notes = plan.sections(body, self.read(folder / GOAL) if (folder / GOAL).is_file() else "")
+            if folder == task and kind == "task" and plan.title and not self.pinned_task_goal(folder):
+                goal = brief
+            content = notes
+            if content and content != goal:
+                source = TICKET if (folder / TICKET).is_file() else DESCRIPTION
+                task_notes += f"\n\n[{folder.relative_to(self.root)}/{source}]\n{content}"
         if not goal:
             raise ValueError(f"Empty goal in {task}")
         owners = [scope_owner, *sorted(domains)] if kind == "task" else [scope_owner]

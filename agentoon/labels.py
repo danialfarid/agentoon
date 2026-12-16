@@ -4,6 +4,7 @@ from pathlib import Path
 
 SCOPE_LIMIT = 40
 TITLE_LIMIT = 96
+CHILD_TITLE_LIMIT = 28
 TASK_PATH = re.compile(r"\btasks/")
 
 
@@ -11,6 +12,13 @@ TASK_PATH = re.compile(r"\btasks/")
 class TaskLabel:
     scope: str
     purpose: str
+    role: str = ""
+
+    @staticmethod
+    def display_package(name: str) -> str:
+        if name.startswith("@"):
+            return name[1:2].upper() + name[2:]
+        return name
 
     @staticmethod
     def validate_child(name: str, description: str | None) -> None:
@@ -47,9 +55,29 @@ class TaskLabel:
         return cls(scope, purpose)
 
     @property
+    def description(self) -> str:
+        return f"{self.role} · {self.scope} · {self.purpose}" if self.role else self.purpose
+
+    def launch_title(self, kind: str) -> str:
+        prefix = {"task": "t.", "domain": "d.", "code": "c.", "reader": "r.", "ops": "o."}.get(kind, "t.")
+        action = re.sub(r"^(?:[tdcro]\.\s*)+", "", self.purpose, flags=re.IGNORECASE).strip()
+        title = f"{prefix} {action}"
+        if len(title) <= CHILD_TITLE_LIMIT:
+            return title
+        short = title[:CHILD_TITLE_LIMIT - 1].rsplit(" ", 1)[0]
+        return (short if len(short) > len(prefix) + 1 else title[:CHILD_TITLE_LIMIT - 1]) + "…"
+
+    @property
     def title(self) -> str:
         scope = self.scope if len(self.scope) <= SCOPE_LIMIT else "…" + self.scope[1 - SCOPE_LIMIT:]
-        if self.matches_scope(self.scope, self.purpose):
+        if self.role:
+            title = self.purpose
+            if len(title) <= CHILD_TITLE_LIMIT:
+                return title
+            short = title[:CHILD_TITLE_LIMIT].rsplit(" ", 1)[0]
+            return (short if len(short) > 3 else title[:CHILD_TITLE_LIMIT - 1]) + "…"
+        elif self.matches_scope(self.scope, self.purpose):
             return scope
-        title = f"{scope} · {self.purpose}"
+        else:
+            title = f"{scope} · {self.purpose}"
         return title if len(title) <= TITLE_LIMIT else title[:TITLE_LIMIT - 1].rstrip() + "…"

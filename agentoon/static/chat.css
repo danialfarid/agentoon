@@ -1,0 +1,23 @@
+.finished-card:has(>.task-chat){flex-wrap:wrap}
+.finished-card>.task-chat{flex:1 0 100%;width:100%}
+.task-chat{box-sizing:border-box;grid-column:1/-1;min-width:0;max-width:100%;padding:.65rem;border:1px solid var(--border-light,#2e3750);border-radius:.5rem;background:var(--bg-input,#0d1119);color:var(--text,#e4e9f5);cursor:default;overflow:hidden}
+.task-chat-heading,.task-chat-controls{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;min-width:0}
+.task-chat-heading>*{min-width:0;overflow-wrap:anywhere}
+.task-chat-status{font-size:.8em;opacity:.85}
+.task-chat-messages{display:grid;gap:.4rem;max-height:16rem;overflow:auto;margin:.5rem 0;user-select:text}
+.task-chat-message{min-width:0;padding:.4rem .55rem;border-radius:.4rem;background:var(--accent-soft,#6c8cff24);overflow-wrap:anywhere;user-select:text}
+.task-chat-message.user{border-left:3px solid var(--border-light,#697894)}
+.task-chat-message.assistant{border-left:3px solid var(--accent,#6c8cff)}
+.task-chat-message p{white-space:pre-wrap;margin:.2rem 0 0}
+.task-chat form{display:grid;gap:.4rem;min-width:0}
+.task-chat-controls>*{min-width:0;max-width:100%}
+.task-chat-controls span{overflow-wrap:anywhere;font-size:.78rem;flex:1 1 100%}
+.task-chat select,.task-chat textarea{box-sizing:border-box;max-width:100%;min-width:0;border:1px solid var(--border-light,#2e3750);border-radius:.35rem;background:var(--bg-input,#0d1119);color:var(--text,#e4e9f5);font:inherit}
+.task-chat select{padding:.3rem;text-overflow:ellipsis}
+.task-chat select[aria-label="Model"]{flex:1 1 9rem}
+.task-chat select[aria-label="Reasoning effort"]{flex:0 1 6.5rem}
+.task-chat option{background:var(--bg-input,#0d1119);color:var(--text,#e4e9f5)}
+.task-chat textarea{width:100%;min-height:4rem;padding:.45rem;resize:vertical;user-select:text}
+.task-chat button{justify-self:end;max-width:100%;padding:.35rem .7rem;border:1px solid var(--border-light,#2e3750);border-radius:.35rem;background:var(--accent-soft,#6c8cff24);color:var(--text,#e4e9f5);white-space:normal}
+.task-chat :is(button,textarea,select):focus-visible{outline:2px solid var(--accent,#6c8cff);outline-offset:2px}
+.task-chat :is(button,textarea,select):disabled{opacity:.6;cursor:not-allowed}

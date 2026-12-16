@@ -13,6 +13,7 @@ from pathlib import Path
 from agentoon.ops_files import Files
 from agentoon.ops_jobs import Jobs
 from agentoon.ops_resources import Resources
+from agentoon.work_tools import WorkTools
 from agentoon.workspace import Workspace
 
 Result = dict[str, object]
@@ -28,14 +29,16 @@ class Operations:
 
     @classmethod
     def guidance(cls, sources: list[Path] | None = None) -> str:
-        paths = [Path(__file__).with_name("operations.md"), cls.config_directory() / "ops/knowledge.md"]
+        paths = [Path(__file__).with_name("prompts") / "operations.md", cls.config_directory() / "ops/knowledge.md"]
         selected = [path for path in paths if path.is_file()]
         if sources is not None:
             sources.extend(selected)
         return "\n\n".join(path.read_text().strip() for path in selected)
 
     def __init__(self, project: Workspace, task: str, write: bool) -> None:
-        top = project.top_task(project.task(task))
+        folder = project.task(task)
+        self.work = WorkTools(project, folder)
+        top = project.top_task(folder)
         self.task = project.task_name(top)
         self.write = write
         owner = hashlib.sha256(str(top).encode()).hexdigest()
@@ -133,7 +136,7 @@ class Operations:
             })
         return tools
 
-    def execute(self, operation: str | None) -> None:
+    def execute(self, operation: str | None, interactive: bool = False, completion: str | None = None) -> None:
         tools = self.tools()
         if operation:
             if operation not in tools:
@@ -153,4 +156,5 @@ class Operations:
         server = MCPServer(name="agentoon-ops")
         for name, (function, description) in tools.items():
             server.tool(name=name, description=description)(function)
+        self.work.register(server, interactive, completion)
         server.run(transport="stdio")

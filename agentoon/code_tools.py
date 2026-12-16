@@ -14,18 +14,12 @@ class Server(TypedDict):
 
 
 class CodeTools:
-    def __init__(self, root: Path, settings: Tools, write: bool, debug: bool, domain: Path | None = None,
-                 *, operations_only: bool = False) -> None:
-        self.mcp_only = operations_only or (domain is not None and settings.serena)
+    def __init__(self, root: Path, settings: Tools, write: bool, debug: bool,
+                 *, operations_only: bool = False, source: Path | None = None) -> None:
+        self.edit_root = source if write else None
+        self.read_root = source if not write and not operations_only else None
+        self.mcp_only = operations_only
         self.servers: dict[str, Server] = {}
-        if settings.serena and not operations_only:
-            context = Path(__file__).with_name("edit.yml" if write else "read.yml")
-            self.servers["serena"] = Server(command="uvx", args=[
-                "--from", "serena-agent==2.1.0", "serena", "start-mcp-server",
-                "--agent-interface", "tools", "--project", str(domain or root), "--context", str(context), "--mode", "no-memories",
-                "--enable-web-dashboard", "false", "--open-web-dashboard", "false",
-                "--log-level", "WARNING",
-            ])
         if debug:
             if not settings.debugger:
                 raise ValueError("Configure tools.debugger before using --debug")
@@ -40,16 +34,24 @@ class CodeTools:
             args.append("--write")
         self.servers["agentoon_ops"] = Server(command=sys.executable, args=args)
 
+    def add_reader(self, root: Path, task: str) -> None:
+        args = ["-I", "-B", "-m", "agentoon.reader", str(root), task]
+        self.servers["agentoon_reader"] = Server(command=sys.executable, args=args)
+
     def arguments(self, provider: Provider) -> list[str]:
+        extra_root = self.edit_root or (self.read_root if provider == "claude" else None)
+        options = ["--add-dir", str(extra_root)] if extra_root else []
         if not self.servers:
-            return []
+            return options
         if provider == "claude":
             config = json.dumps({"mcpServers": self.servers})
             allow = ",".join(f"mcp__{name}__*" for name in self.servers)
-            return [f"--mcp-config={config}", f"--allowedTools={allow}"]
-        options = []
+            return [*options, f"--mcp-config={config}", f"--allowedTools={allow}"]
         for name, server in self.servers.items():
             prefix = f"mcp_servers.{name}"
+            if name in {"agentoon_ops", "agentoon_reader"} and "--completion" in server["args"]:
+                for tool in ("finish_work", "submit_plan", "ask_user", "update_work"):
+                    options.extend(["-c", f'{prefix}.tools.{tool}.approval_mode="approve"'])
             options.extend(["-c", f"{prefix}.command={json.dumps(server['command'])}",
                             "-c", f"{prefix}.args={json.dumps(server['args'])}",
                             "-c", f"{prefix}.startup_timeout_sec=90", "-c", f"{prefix}.required=true"])

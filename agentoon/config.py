@@ -25,7 +25,7 @@ class Schema(BaseModel):
 class Choice(Schema):
     model: LegacyLevel | ModelName | None = None
     effort: LegacyLevel | EffortName | None = None
-    agents: Annotated[list[ModelName], Field(min_length=1)] | None = None
+    agents: list[ModelName] | None = None
 
     def explicit(self) -> tuple[str, str]:
         if not isinstance(self.model, str) or ":" not in self.model or not isinstance(self.effort, str):
@@ -33,7 +33,7 @@ class Choice(Schema):
         return self.model, self.effort
 
 
-Kind = Literal["task", "domain", "code", "ops"]
+Kind = Literal["task", "domain", "code", "ops", "reader"]
 
 
 class Scope(Choice):
@@ -71,10 +71,17 @@ class Digestion(Choice):
 
 
 class Tools(Schema):
+    sibling_sources: list[Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")]] = Field(default_factory=list)
     ops_scratch: Text | None = None
     termdeck: Text | None = None
-    serena: bool = True
     debugger: list[Text] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_serena(cls, value: object) -> object:
+        if isinstance(value, dict) and "serena" in value:
+            return {key: item for key, item in value.items() if key != "serena"}
+        return value
 
 
 PromptSection = Literal["git_status", "command_history", "skills", "delegation", "model_catalog", "coordinator_tools"]
@@ -85,7 +92,22 @@ class Prompt(Schema):
     codex_shared_cache: bool = True
 
 
+class MemorySettings(Schema):
+    compact_after_chars: int = Field(default=20000, gt=0)
+    growth_chars: int = Field(default=10000, ge=0)
+    frequent_hours: float = Field(default=24, gt=0)
+    maximum_chars: int = Field(default=80000, gt=0)
+    scopes: dict[Text, int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> Self:
+        if any(not 0 < value <= self.maximum_chars for value in [self.compact_after_chars, *self.scopes.values()]):
+            raise ValueError("Memory limits must be positive and within maximum_chars")
+        return self
+
+
 class Config(Schema):
+    memory: MemorySettings = Field(default_factory=MemorySettings)
     prompt: Prompt = Field(default_factory=Prompt)
     native_memory: bool = False
     exclude_dirs: list[Text] = Field(default_factory=list)
@@ -167,6 +189,40 @@ class Config(Schema):
     def available(self) -> dict[str, list[str]]:
         return {f"{provider}:{name}": self.efforts[provider]
                 for provider, names in self.models.items() if shutil.which(provider) for name in names}
+
+    def fresh_available(self, termdeck_port: int | None) -> dict[str, list[str]]:
+        from .model_catalog import discover
+
+        available: dict[str, list[str]] = {}
+        for provider, names in self.models.items():
+            if not shutil.which(provider):
+                continue
+            discovered = discover(provider, termdeck_port=termdeck_port)
+            entries = discovered if discovered is not None else {name: self.efforts[provider] for name in names}
+            for name, efforts in entries.items():
+                eligible = [effort for effort in efforts if effort not in {"none", "minimal", "low"}]
+                if eligible:
+                    available[f"{provider}:{name}"] = eligible
+        return available
+
+    def fresh_allowed(self, model: str, agents: list[str] | None, available: dict[str, list[str]]) -> bool:
+        if agents is None or model in agents:
+            return True
+        name = model.partition(":")[2]
+        providers = {key.partition(":")[0] for key in available if key.partition(":")[2] == name}
+        providers.update(provider for provider, names in self.models.items() if name in names)
+        return name in agents and len(providers) == 1
+
+    def select_fresh(self, choice: Choice, available: dict[str, list[str]]) -> Route:
+        model, effort = choice.explicit()
+        if model not in available:
+            raise ValueError(f"Unavailable model {model!r}; specify an available exact provider:ID")
+        if effort not in available[model]:
+            raise ValueError(f"Unknown effort {effort!r} for {model}")
+        if not self.fresh_allowed(model, choice.agents, available):
+            raise ValueError(f"Model {model!r} is outside the folder's allowed agents")
+        provider, name = model.split(":", 1)
+        return Route(provider=provider, name=name, effort=effort)
 
     def select(self, choice: Choice) -> Route:
         model, effort = choice.explicit()

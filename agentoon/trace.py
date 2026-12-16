@@ -113,7 +113,7 @@ class PromptTrace:
             return
         app = web.Application(client_max_size=0)
         app.router.add_route("*", self.prefix + "/{path:.*}", self.receive)
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()

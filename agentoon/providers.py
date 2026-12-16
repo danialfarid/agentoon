@@ -14,9 +14,12 @@ if TYPE_CHECKING:
     from agentoon.deck import Deck
 
 from agentoon.code_tools import CodeTools
+from agentoon.completion import Completion
 from agentoon.config import Prompt, Route
 from agentoon.labels import TaskLabel
+from agentoon.progress import Progress
 from agentoon.trace import PromptTrace
+from agentoon.work_tools import Question
 from agentoon.workspace import SESSION, DomainSession, Workspace
 
 
@@ -42,10 +45,12 @@ class Providers:
         arguments = ["-c", "project_doc_max_bytes=0"]
         if route.effort != "default":
             arguments.extend(["-c", f'model_reasoning_effort="{route.effort}"'])
-        worker = Path(__file__).with_name("worker.md")
+        worker = Path(__file__).with_name("prompts") / "worker.md"
         arguments.extend(["-c", f"model_instructions_file={json.dumps(str(worker))}"])
         if tools is None or tools.mcp_only:
             arguments.extend(["--disable", "shell_tool"])
+        elif not write:
+            arguments.extend(["-c", 'approval_policy="never"'])
         arguments.extend(["--enable" if native_memory else "--disable", "memories"])
         for flag in ("use_memories", "generate_memories"):
             arguments.extend(["-c", f"memories.{flag}={str(native_memory).lower()}"])
@@ -206,21 +211,125 @@ class TermDeck:
                 raise RuntimeError("TermDeck returned an empty final response")
 
     @classmethod
+    async def check_worker(cls, client: Client, session_id: str, deadline: float, reply: Path) -> float:
+        now = asyncio.get_running_loop().time()
+        if now < deadline:
+            return deadline
+        status = await cls.call(client, "session_status", session_id=session_id)
+        stopped = status.get("running") is False or status.get("status") in {"completed", "error", "closed", "dead"}
+        if stopped and not reply.exists():
+            raise RuntimeError(f"Inspect TermDeck session {session_id} before resuming")
+        return now + 10
+
+    @classmethod
+    async def interactive_result(cls, client: Client, project: Workspace, task: Path, pending: Path,
+                                 receipt: dict[str, Any], slots: asyncio.Semaphore | None) -> str:
+        session_id = receipt["session_id"]
+        binding = Completion.model_validate(receipt["completion"]) if "completion" in receipt else None
+        if binding:
+            binding.verify(receipt)
+            if binding.path(project, task).parent != pending.parent:
+                raise ValueError("Mismatched completion turn")
+            answered = receipt.get("answered_question")
+            if answered is not None:
+                if (not isinstance(answered, dict) or type(answered.get("round")) is not int
+                        or answered["round"] < 0 or answered["round"] + 1 != binding.round(receipt)
+                        or not isinstance(answered.get("token"), str) or not answered["token"]):
+                    raise ValueError("Invalid answered question")
+                binding.retire_question(project, task, answered["round"], answered["token"])
+        next_check = 0.0
+        while True:
+            if binding:
+                reply = binding.path(project, task)
+                binding.recover(project, task, binding.round(receipt))
+                if reply.exists():
+                    if "waiting" in receipt or Question.load(project, task):
+                        raise RuntimeError("Reply conflicts with pending question")
+                    return project.read(reply)
+                question = Question.load(project, task)
+                if not question and "waiting" not in receipt:
+                    next_check = await cls.check_worker(client, session_id, next_check, reply)
+                    await asyncio.sleep(0.5)
+                    continue
+            elif not receipt.get("waiting"):
+                text = await cls.final_response(client, session_id, receipt["since"], pending)
+                question = Question.load(project, task)
+                if not question:
+                    return text
+            else:
+                question = Question.load(project, task)
+            if not question:
+                raise RuntimeError("Check the pending question and terminal before resuming")
+            if "waiting" not in receipt:
+                receipt["waiting"] = question.token
+                Workspace.save(pending, json.dumps(receipt))
+            Progress(task).report_progress("Waiting for your answer")
+            release = slots is not None and (not binding or question.blocking)
+            if release and slots:
+                slots.release()
+            try:
+                while True:
+                    question = Question.load(project, task)
+                    if not question or question.token != receipt["waiting"] or question.sending:
+                        raise RuntimeError("Check the pending question and terminal before resuming")
+                    if question.answer:
+                        break
+                    if binding:
+                        next_check = await cls.check_worker(client, session_id, next_check, reply)
+                    await asyncio.sleep(1)
+            finally:
+                if release and slots:
+                    await slots.acquire()
+            question.sending = True
+            question.save(task)
+            delivery = await cls.call(client, "send_prompt", session_id=session_id,
+                                      text=f"User answer to {question.question}\n{question.answer}")
+            if delivery.get("delivery") == "failed" or delivery.get("prompt_submitted") is False:
+                question.sending = False
+                question.answer = ""
+                question.save(task)
+                raise RuntimeError("Answer delivery failed. Check the terminal before resuming.")
+            if delivery.get("delivery") == "unconfirmed" or not delivery.get("since"):
+                raise RuntimeError("Answer delivery unconfirmed. Inspect the terminal before retrying.")
+            receipt["since"] = delivery["since"]
+            del receipt["waiting"]
+            if binding:
+                round_number = binding.round(receipt)
+                receipt["answer_round"] = round_number + 1
+                receipt["answered_question"] = {"round": round_number, "token": question.token}
+            Workspace.save(pending, json.dumps(receipt))
+            if binding:
+                binding.retire_question(project, task, round_number, question.token)
+            else:
+                (task / Question.filename).unlink()
+            Progress(task).report_progress("Continuing with your answer")
+
+    @classmethod
     async def run(cls, root: Path, task: Path, route: Route, prompt: str, write: bool, reply: Path, tools: CodeTools | None = None,
                   session: DomainSession | None = None, native_memory: bool = False, verbose: bool = False,
                   settings: Prompt | None = None, *, deck: Deck | None = None, executable: str | None = None,
-                  label: TaskLabel, context_prefix: str = "", cache_scope: tuple[str, ...] = ()) -> str:
+                  label: TaskLabel, kind: str = "task", context_prefix: str = "", cache_scope: tuple[str, ...] = (),
+                  slots: asyncio.Semaphore | None = None, completion: Completion | None = None) -> str:
         pending = reply.parent / ".termdeck.json"
         record = reply.with_suffix(".agent.json")
+        project = Workspace(root)
         resume = pending.exists()
+        if completion and completion.path(project, task) != reply:
+            raise ValueError("Mismatched completion reply")
+        if not resume and not completion:
+            raise ValueError("New TermDeck workers require completion binding")
         trace = PromptTrace(route.provider, settings=None if resume else settings,
                             tool_free=tools is None, trace_file=deck is not None,
                             context_prefix="" if resume else context_prefix, project=root, cache_scope=cache_scope)
         async with cls.client(deck.port if deck else None, executable) as client, trace.listen(verbose and not resume) as endpoint:
             if resume:
-                receipt = json.loads(pending.read_text(encoding="utf-8"))
-                if "route" in receipt:
-                    route = Route.model_validate(receipt["route"])
+                receipt = json.loads(project.read(pending))
+                if completion:
+                    completion.verify(receipt)
+                elif "completion" in receipt:
+                    raise ValueError("Missing completion binding on resume")
+                if "route" in receipt and Route.model_validate(receipt["route"]) != route:
+                    raise ValueError("Pending TermDeck route disagrees with the saved assignment")
             else:
                 if write and deck and deck.full_access:
                     mode = "full-access"
@@ -231,19 +340,22 @@ class TermDeck:
                 placement = {**deck.scope, "origin_session": deck.session} if deck else {}
                 launched = await cls.call(
                     client, "spawn_agent", model=route.provider, model_name=route.name, permission=mode,
-                    title=label.title, description=label.purpose, prompt=prompt, cwd=str(root), **placement,
+                    title=label.launch_title(kind), description=label.description, prompt=prompt, cwd=str(root), **placement,
                     session_ref=session.session_id if session else "",
                     additional_args=shlex.join(Providers.arguments(route, write, tools, native_memory, endpoint)),
                 )
                 if launched.get("prompt_submitted") is False or launched.get("delivery") == "failed":
                     raise RuntimeError(f"TermDeck rejected prompt for session {launched['session_id']}")
                 receipt = {"session_id": launched["session_id"], "since": launched["since"], "route": route.model_dump()}
+                receipt["completion"] = completion.model_dump()
                 if trace.output:
                     receipt["trace_path"] = trace.output.name
                 Workspace.save(pending, json.dumps(receipt))
             session_id = receipt["session_id"]
-            text = reply.read_text(encoding="utf-8") if reply.exists() else await cls.final_response(
-                client, session_id, receipt["since"], pending)
+            if not completion and reply.exists():
+                text = project.read(reply)
+            else:
+                text = await cls.interactive_result(client, project, task, pending, receipt, slots)
             if not reply.exists() or not record.exists():
                 details = await cls.call(client, "get_session", session_id=session_id)
                 provider_id = details.get("agent_session_id")
@@ -254,7 +366,10 @@ class TermDeck:
                     session.bind(provider_id)
                     Workspace.save(task / SESSION, session.model_dump_json())
                 Workspace.save(record, json.dumps({**receipt, "agent_session_id": provider_id}))
-                Workspace.save(reply, text)
+                if not completion:
+                    Workspace.save(reply, text)
+            if completion:
+                completion.retire_reply(project, task, completion.round(receipt))
             await cls.call(client, "close_session", session_id=session_id)
             pending.unlink()
             return text

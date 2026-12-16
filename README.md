@@ -4,7 +4,7 @@ Agentoon runs a project task as a tree of short Codex or Claude Code sessions. T
 
 ## Quick start
 
-Use Python 3.11 or newer on macOS or Linux. Install Agentoon from GitHub with `uv tool install git+https://github.com/danialfarid/agentoon.git`. For an editable install from the repository, use `uv tool install --editable .`. Install and authenticate the provider CLIs you configure. The default Serena integration uses `uvx`.
+Use Python 3.11 or newer on macOS or Linux. Install Agentoon from GitHub with `uv tool install git+https://github.com/danialfarid/agentoon.git`. For an editable install from the repository, use `uv tool install --editable .`. Install and authenticate the provider CLIs you configure.
 
 From a target project directory, run the following with Agentoon on PATH, or pass `--root /path/to/project` before the command.
 
@@ -19,6 +19,28 @@ agentoon run filing-review
 ```
 
 Package directories must exist. `init` creates the root settings, a customizable coding-standards.md, the root memory pair and tasks/. It preserves existing standards and memory. Edit the root settings to match your available models. `show` previews Agentoon's part of the first prompt without starting a provider.
+
+## Two-column task board
+
+Agentoon bundles the Planner board source and assets; no sibling Planner checkout or extra is needed for the Markdown task board. The standalone Planner checkout, service and database remain independent. The optional `legacy-planner` extra supplies dependencies for the bundled legacy server and storage modules; the Agentoon board does not run those flows.
+
+Run `agentoon board` from a configured repository and open [the local board](http://127.0.0.1:8540). Use `--port` for the board and `--termdeck-port` for a separate TermDeck instance. Agentoon requires `termdeck-agents`. For the local workspace integration, install the two sibling checkouts together with `uv tool install --editable . --with-editable ../termdeck` from Agentoon and run TermDeck from that checkout. The board listens on loopback.
+
+- The searchable project and domain pickers list valid Agentoon projects and scopes. Click a breadcrumb label to navigate, or double-click it or use its chevron to open a picker. Each tab's project selection is validated on every data request; switching projects does not move tasks. The unqualified startup board remains usable for its own project when TermDeck is offline or the project is unregistered; explicit selections require an available registration. The header **+** can register an existing folder through TermDeck's native picker. It does not initialize the folder; an Agentoon configuration must already exist before the board can switch to it.
+- The domain picker and directory breadcrumbs filter the board independently of task ancestry. **All** shows every scope; a domain includes its descendant domains. Tasks assigned across domains remain under their real parent, with a parent link when that parent is outside the view. Task breadcrumbs navigate the actual task tree.
+- The header **+** and task add controls open an inline task title: Enter creates it and Escape cancels. Newly created tasks default to priority 3, size M and impact 3 when no estimate is supplied; existing missing values remain unchanged. Use a card's expand and focus buttons for details or a full-screen branch; card text remains selectable. Use task breadcrumbs or browser history to navigate. Peers use two columns, falling to one on narrow screens and nested previews. Use the pencil, inline descriptions and action menu to edit tasks or move an idle plan.
+- Priority **P** is separate from **EI**, the impact level divided by size level: XS through XL map to levels 1–5. The visual P/I/E editor saves a size, not numeric work points. Existing numeric estimates remain stored and map to levels at 1, 2, 3 and 5; a size overrides them for display. A parent without an estimate uses a complete leaf-point sum when available, otherwise M. Missing priority or impact displays level 3. EI sorting uses the unrounded ratio descending, then higher impact; weighted progress retains its own calculation.
+- The canonical `task.yaml` stores title, status, priority, size, impact, optional `end_date`, and separate Markdown `description` and `requirements`. The size control and calendar save independently; legacy numeric points remain readable. Existing `desc.md` and `task.md` are read without conversion. An edit writes only `task.yaml`; legacy files remain untouched, and `task.md` preserves assignments and replay. Click either part of an open coordinator description to edit inline. Save with Ctrl/⌘+Enter. Agent assignments and completed descriptions are read-only. Progress stays separate.
+- Explicitly convert one existing task with `workspace.migrate_task(workspace.task("name"), priority=3)` on a configured `Workspace`. Conversion is idempotent, preserves legacy files and maps numeric points to a size without removing points. Inferred statuses remain `auto`; no bulk migration occurs on read. YAML parsing rejects duplicate keys, aliases, merges and unknown fields. PyYAML rewrites formatting and does not preserve YAML comments on edits, although Markdown field values are retained.
+- Two or more finished siblings form a tinted stack: expand it to open individual cards, then use the recollapse control. A single finished card opens directly. The same rule applies to top-level tasks.
+- Code, Ops and Reader specialists have role icons; a pulsing dot identifies live work. Cards show available work duration, creation age and recent meaningful updates. The active-children control retains paths to active descendants, and its setting persists per project. In reorder mode, use the grip or its arrow keys to reorder eligible peers. Short role prefixes appear on new worker terminals only.
+- The card chat button opens the task chat; drafts survive board refreshes. The header **TermDeck** button opens the full workspace at `/p/{project}?agentoon=1`, transcript first. Its filtered task sidebar contains the opened and selected tasks, active work, saved-history tasks and their ancestors; use its return control to return to the board. Files are rooted at the assigned source or owning domain when available, otherwise the project. TermDeck provides settings and an interactive terminal for a live session. For a closed worker, the saved receipt can provide paged transcript history when the local history is available.
+- The Planner API at `/api/items` reads cards and accepts POST with a description and optional name, goal, owner, parent, size, impact, eta_date and status. PATCH accepts an id and changed size, priority_level, impact or eta_date; null clears ETA. Legacy numeric points remain supported by the API. Rename with title or move a plan with status in a separate PATCH. The board stores project-local sort, reorder mode, manual order and active-only parent preferences in `.agentoon/board.json`; guarded PATCH `/board-settings` merges those fields. POST and PATCH require JSON and a matching Origin. Finishing and archiving stay in Agentoon.
+- **Start** opens an interactive coordinator in TermDeck. Choose model and reasoning effort separately. The coordinator can fill missing planning values through `update_work(size=…, impact=…)`. Explicit estimates take priority. A coordinator or domain can call `create_subtask(name, description, goal, size=…, impact=…)` to plan work without dispatching it. An approved children plan launches workers and can include size and impact.
+- **Needs attention** lists structured `ask_user` requests. Select an option or type an answer. Blocking requests end the worker’s current turn. A nonblocking request allows the worker to continue independent work. Only blocking questions release the execution slot. The runner sends the answer to the same session before accepting completion. An interrupted or unconfirmed delivery needs terminal inspection before retrying. The board is for trusted local users.
+- **Memory** shows sizes, effective thresholds and the timestamped history of compactions and digestions. The board can browse tasks while TermDeck is offline. Start the service to launch agents.
+
+Run `agentoon prompts` for the editable Markdown directory. See [prompt order and per-role exceptions](agentoon/prompts/README.md).
 
 ## Launching tasks in TermDeck
 
@@ -77,7 +99,7 @@ When context is added, `context_bytes` and `context_sha256` describe the UTF-8 t
 
 Set `exclude_dirs` in the root configuration to skip directory names during domain discovery and scheduled digestion. Explicitly addressed scopes remain accessible.
 
-Every folder can have `knowledge.md` for durable rules and decisions that apply to the folder and its descendants, `memory.md` for recent notes and agentoon.toml for local overrides. Initialize folders as needed. Each task also has task.md for the goal. Use `agentoon task filing-review/trace-acceptance "Trace the acceptance check" --description "Trace acceptance checks" --kind domain --package miner/sec --model codex:gpt-6.2-sol --effort medium` to create a nested task manually. Run a manually created child by its full task name. Automatic plans create their own new children.
+Every folder can have `knowledge.md` for durable rules and decisions that apply to the folder and its descendants, `memory.md` for recent notes and agentoon.toml for local overrides. Initialize folders as needed. Each task also retains task.md for the original assignment and replay; the board uses the brief in task.yaml when available. Use `agentoon task filing-review/trace-acceptance "Trace the acceptance check" --description "Trace acceptance checks" --kind domain --package miner/sec --model codex:gpt-6.2-sol --effort medium` to create a nested task manually. Run a manually created child by its full task name. Automatic plans create their own new children.
 
 A coordinator receives project knowledge and the task chain. Repeat `--package` to request a separate domain worker for each folder. The coordinator supplies a focused question to each and receives only its answer. A direct `--kind domain` assignment targets exactly one folder.
 
@@ -85,27 +107,46 @@ For the miner/sec domain, Agentoon loads project, miner and miner/sec knowledge.
 
 Existing scopes using mem-lt.md and mem-st.md continue to work in place. Rename each file to its new name to switch. If both names exist for the same purpose, Agentoon reports the conflict. Automatic digestion recognizes memory.md alongside knowledge.md or agentoon.toml, so unrelated standalone notes are skipped.
 
+### Sibling checkouts
+
+List individual sibling directory names under `[tools]` in the coordinating project's `agentoon.toml`, for example `sibling_sources = ["planner"]`. Select that source with `"packages":["@planner"]`. The delegate directory lists configured choices. Names resolve to direct, non-symlinked siblings of the project.
+
+The terminal stays in the coordinating project. The selected checkout is supplied as source context. Writable coders receive that directory through `--add-dir`; read-only Claude workers receive it for native reads. Readers resolve excerpts there. The coordinating project keeps its own standards, tasks and sibling notes in local storage. Notes for `@planner` live under `.agentoon/sources/planner/`. This hidden folder is outside automatic digestion.
+
+Child tabs show a short action such as `Fold finished cards`. Session details include the role and source. Put files, symbols, edits and checks in the assignment. The API context supplies the standing rules and selected source root.
+
+### Reader role and progress
+
+Use `kind: "reader"` with one package and a goal naming the package-relative files and question. For example, ask a reader in `miner/sec` to locate retry messages in `logs/filings.log` and cite the relevant lines. A reader gets project rules, its own notes and the brief. Agentoon exposes a read-only excerpt tool and a progress tool. The reader cannot delegate or change package notes.
+
+`read_excerpt` scans one UTF-8 file by line or literal match. It returns numbered excerpts up to 500 characters per line and 6,000 characters per call. Hidden paths, symlinks, Agentoon task storage, binary data and lines over 4 MiB are excluded. Use Ops for host access. A reader works on local files.
+
+Agentoon reports queued, working, waiting and review phases automatically. A worker can call `update_work(status=…)` for a milestone of up to 160 characters. The latest status is stored separately from memory and appears in `agentoon tasks` under working agents during a run.
+
 ## Planning tasks
 
 Create a project task with `agentoon task filing-review "Check amendment eligibility"`. For work confined to a domain, use `agentoon task miner/sec/tasks/filing-review "Check amendment eligibility"` after registering that domain. Use the same name in later commands. A domain keeps its tasks and archive under its own directory.
 
-`task.md` holds the short assignment. Supply `--requirements` at creation or edit `desc.md` to plan the work, keeping requirements below the TOML header. The launcher accepts optional planning points and impact. A sample card follows.
+`task.md` retains the original assignment. Supply `--requirements` at creation or edit `task.yaml` to plan the work. A sample card follows.
 
-```md
-+++
-status = "backlog"
-points = 3
-impact = 4
-dependencies = ["check-source-times"]
-+++
-
-Compare the proposed cutoff with existing filing times.
-Report any changed eligibility with evidence for each change.
+```yaml
+title: Review filing eligibility
+status: backlog
+priority: 2
+size: M
+impact: 4
+dependencies: [check-source-times]
+description: |
+  Compare the proposed cutoff with existing filing times.
+requirements: |
+  Report any changed eligibility with evidence for each change.
 ```
 
-Statuses are `backlog`, `active`, `blocked` and `done`. Points estimate work. Impact ranges from 1 to 5. Both can stay unset. The provider's reasoning effort is selected separately. Legacy tasks work without `desc.md`.
+Statuses are `backlog`, `active`, `blocked`, `done` and `auto` (inferred). Size estimates work; impact ranges from 1 to 5. The provider's reasoning effort is selected separately. Legacy tasks work without `task.yaml`.
 
 Use `agentoon tasks` for JSON records or `agentoon tasks --owner miner/sec` to limit the list to a domain. Use `--owner .` for the project. The map shows active and blocked work and counts backlog items. Done tasks remain available for iteration. The list infers working agents from task locks and checkpoints. A pending TermDeck receipt can supply a session ID for opening a terminal. Check TermDeck for live state.
+
+Each task record includes its `kind`, a project-relative `file` to open and nested `subtasks`. Each top-level record lists the working agents for its whole tree. A follow-up can link to the pending turn’s TermDeck session. Records can carry a size and, for legacy tasks, stored numeric points; neither is guaranteed to be present.
 
 Use `agentoon finish filing-review "Reviewed all cutoffs"` for an interactive task. Completion keeps the task in place. Only after explicit approval for this specific task, run `agentoon archive filing-review --approve`. The review checks for pending work and moves the whole tree into the owner's `tasks/archive/` directory. Scheduled digestion never archives tasks.
 
@@ -124,9 +165,9 @@ Use `agentoon delegate NAME --list` to see `available` (each explicit model mapp
 Every **new child** needs both fields, including nested code workers and manually created subtasks:
 
 - `name`: a unique, lowercase action slug like `verify-acceptance-times`. Use hyphen-separated letters and digits with at least two words containing letters. Describe the action and subject; Agentoon checks structure, not a list of verbs.
-- `description` (CLI: `--description`): a short action and subject on one line, at least two words and at most 120 characters. Do not repeat the package, paste a prompt or include private details. Agentoon stores this as `Description:` in the task’s `knowledge.md`. Top-level task descriptions are optional.
+- `description` (CLI: `--description`): a short action and subject on one line, at least two words and at most 120 characters. Do not repeat the package, paste a prompt or include private details. Agentoon stores this as `title` in `task.yaml`; older tasks can fall back to `Description:` in `knowledge.md`. Top-level task descriptions are optional.
 
-Tabs use the assigned or inherited package and the current task description. For `.` or unscoped work, the launcher project name is the default. Use a description such as `Agentoon · Label worker tabs` to identify a different project. Older tasks without descriptions use a readable form of their original name, never the goal text. Existing plans, interrupted delegations and named follow-ups keep their original names.
+Use a two to four word action such as `Label worker tabs` for the description. Child titles are limited to 28 characters. Older tasks without descriptions use a readable form of their original name. Existing plans, interrupted delegations and named follow-ups keep their original identifiers.
 
 An interactive coordinator can list and delegate without its own route. For standalone runs, supply both choices to `task` or `deck`.
 
@@ -157,9 +198,9 @@ Agentoon reads older numbered catalogs in memory without rewriting the project. 
 
 ## Workers
 
-The default kind is task. It coordinates decisions and writes self-contained child goals. A domain worker inspects its package through read-only Serena, decides behavior and specifies exact changes. A code worker implements and verifies the request using coding-standards.md and project-wide Serena for caller and refactoring support. It receives the task brief and project rules. Use `--kind code` for direct coding assignments. Outside the TermDeck launcher, pass `--write` to enable requested source edits and Serena refactoring. Use `--debug` for explicitly authorized debugging. Set tools.debugger to your debugger's stdio command and arguments. The supplied command uses a local Node installation of mcp-debugger. Debugging runs real code.
+The default kind is task. It coordinates decisions and writes self-contained child goals. A domain worker reviews the relevant source, decides behavior and specifies edits and checks. A reader can gather evidence across a larger set of files. A code worker implements and verifies the request using coding-standards.md. Inspect files normally with shell and `rg` where available, or Claude native Read, Grep and Glob. Use Reader for targeted evidence. Use `--kind code` for direct coding assignments. Outside the TermDeck launcher, pass `--write` to enable requested source edits. Use `--debug` for explicitly authorized debugging. Set tools.debugger to your debugger's stdio command and arguments. The supplied command uses a local Node installation of mcp-debugger. Debugging runs real code.
 
-The direct backend uses Codex exec and Claude print sessions. Domain conversations persist for named follow-ups. Coordinators and code workers are ephemeral by default. The runner supplies the scoped prompt, limits automatic project guidance and keeps raw tool activity out of the parent's prompt. Provider tools and platform instructions can still add context. Package selection is a context boundary. A writable worker has project-level access. Serena can create its project configuration and index under .serena even when inspecting code.
+The direct backend uses Codex exec and Claude print sessions. Domain workers and single-package coders retain their conversations for same-parent follow-ups. Independent runs can work concurrently in the same project and edit the same source tree. Activity markers report running tasks without reserving files. The runner supplies the scoped prompt and keeps raw tool activity out of the parent's prompt. Provider tools and platform instructions can still add context. Package selection scopes context, not filesystem reads. A writable worker has project-level access.
 
 Set `backend = "termdeck"` with a running local deck to use its MCP server. The executable must support `termdeck mcp`. Agentoon checks `AGENTOON_TERMDECK` first, then `tools.termdeck` in the project root’s `agentoon.toml`, then `termdeck` on PATH. For example:
 
@@ -168,11 +209,11 @@ Set `backend = "termdeck"` with a running local deck to use its MCP server. The 
 termdeck = "~/bin/termdeck"
 ```
 
-Agentoon checkpoints the TermDeck session ID and prompt stamp in `.termdeck.json`. Before closing the terminal it saves the raw answer and a separate `.*.agent.json` receipt for that turn containing the TermDeck `session_id`, provider `agent_session_id`, route and, when captured to a file, trace path. TermDeck hosts interactive provider terminals and may supply additional tools. Set AGENTOON_CODEX_BASE_URL to an existing loopback HTTP proxy if using one.
+Agentoon checkpoints the TermDeck session ID and prompt stamp in `.termdeck.json`. New worker receipts bind a versioned request to one task, turn, reply and validation mode. Workers call `finish_work` or, when eligible, `submit_plan` through Ops or Reader MCP. Rejected arguments can be corrected. No terminal answer is required. The runner validates the durable reply again and records notes and checkpoints. Direct workers still return JSON; coordinator tools do not receive completion access. Before closing the terminal Agentoon saves the answer and a separate `.*.agent.json` receipt for that turn containing the TermDeck `session_id`, provider `agent_session_id`, route and, when captured to a file, trace path. TermDeck hosts interactive provider terminals and may supply additional tools. Set AGENTOON_CODEX_BASE_URL to an existing loopback HTTP proxy if using one.
 
 For an interrupted interactive `delegate`, reissue the identical unfinished named domain request on stdin with the original coordinator name, `--write` and permission settings. Agentoon checks the saved domain session, goal and scope, then reuses the domain plan and child checkpoints. Older requests lack a permission checkpoint; verify the original flags before retrying. Use a named follow-up for a completed domain, not a repeated name.
 
-If a stamped wait times out and an idle session has a later final, Agentoon stops without taking that answer or closing the terminal. The coordinator must inspect the reported `.termdeck.json` and session transcript. An intervening message can put the final under another prompt. Only after verifying the exact continuation and its answer in the same session, replace just `since` in the pending receipt with that continuation’s original TermDeck prompt stamp, including the prompt mark. Never substitute a bare timestamp or an unrelated answer. If uncertain, leave the receipt intact and stop. Otherwise reissue the approved request as above.
+Only legacy pending receipts without a completion binding use stamped terminal responses. If a stamped wait times out and an idle session has a later final, Agentoon stops without taking that answer or closing the terminal. The coordinator must inspect the reported `.termdeck.json` and session transcript. An intervening message can put the final under another prompt. Only after verifying the exact continuation and its answer in the same session, replace just `since` in the pending receipt with that continuation’s original TermDeck prompt stamp, including the prompt mark. Never substitute a bare timestamp or an unrelated answer. If uncertain, leave the receipt intact and stop. Otherwise reissue the approved request as above.
 
 Use `resume` with the original task name and write/debug flags after interruption. It reuses saved plans and results, and waits on outstanding TermDeck receipts. Inspect any unfinished direct edit before resuming because a killed process can leave partial changes. Malformed responses are saved as hidden .reply files in the task folder for inspection and correction. A completed task returns its stored answer. Use a new task for a different goal.
 
@@ -231,20 +272,19 @@ Set `native_memory = true` at the root to enable provider-managed memory for reg
 
 At each final answer the domain agent decides whether the next person working in the folder needs to know something that code alone would miss. Keep a brief reason when it helps. Omit routine progress, obvious implementation details and duplicates. Use plain bullets without required labels, titles or length limits.
 
-The task-level `memory` field is separate. Return `"memory_updates":[]` when there is nothing useful to record for the domain. For example, a domain can answer with these edits.
+Use the task-level `memory` field in a final answer or plan, or call `update_work` during the run. The MCP call can combine a milestone and memory notes in one request. Use `scope: "domain"` only as an owning domain. Its default is the current task.
 
 ```json
-{
-  "answer": "The cutoff is inclusive.",
-  "memory_updates": [
-    {"op": "add", "text": "- Include equality at the cutoff to match live ingestion."},
-    {"op": "update", "old": "- Use the sample calendar for fixtures.", "text": "- Use the exchange calendar to cover holidays."},
-    {"op": "remove", "old": "- Check which calendar to use."}
-  ]
-}
+{"status":"Comparing both cutoff rules","memory":["Correction: equality is included at the cutoff."],"scope":"domain"}
 ```
 
-Agentoon applies the batch to the owning folder's `memory.md` under a lock. Updates and removals require one exact line match. A stale or ambiguous edit stops the batch. Review the saved reply against the current notes, correct it and resume.
+A final response can also include new domain notes.
+
+```json
+{"answer":"The cutoff is inclusive.","memory_updates":[{"op":"add","text":"- Include equality to match live ingestion."}]}
+```
+
+Each normal note batch uses one checked OS append to the scope's raw log. Concurrent calls keep identical notes. A corrected decision belongs at the end. Line numbers and note identifiers are unnecessary. Historical edit records remain readable. New edits and removals are rejected.
 
 A newer confirmed decision in `memory.md` takes precedence over older knowledge in that scope. Suppose a cache folder allowed reuse by filename. After finding a collision, the domain records:
 
@@ -259,9 +299,9 @@ Only the first bullet replaces the filename rule in that folder's `knowledge.md`
 
 ## Local Git history
 
-Ordinary task and domain saves stay local and uncommitted. Only digestion that changes a scope’s durable knowledge can commit. That one commit includes the changed knowledge file and the short-term memory file only if digestion changed it too. Cleaning up short-term notes alone does not create a commit. Remove the obsolete `auto_commit_memory` key from older project settings.
+Ordinary task and domain saves stay local and uncommitted. Only digestion that changes a scope’s durable knowledge can commit, and that commit includes only the changed knowledge file. Cleaning up short-term notes alone does not create a commit. Remove the obsolete `auto_commit_memory` key from older project settings.
 
-Agentoon commits by path, leaving other files and unrelated staged edits alone. The commit contains the resulting contents of the digest files, not just individual lines. If new notes arrive while digesting, Agentoon defers a commit that would include those concurrent appends.
+Agentoon commits by path, leaving other files and unrelated staged edits alone. Concurrent raw notes are not included in the knowledge commit and remain visible after the captured digest prefix.
 
 Agentoon respects Git ignore rules. If a target already has staged edits or conflicts, it saves the notes and warns that it skipped the commit for that scope. Git failures such as a missing author identity or a rejecting hook also leave the notes on disk and print a warning. Without Git or a worktree, saving works normally. Agentoon never initializes a repository or pushes.
 
@@ -277,9 +317,27 @@ Before a move, a completion review considers each task's notes in isolation. A s
 - `agentoon digest miner/sec` — folder. Guidance applies only to that subtree.
 - `agentoon digest tasks/filing-review/trace-acceptance` — nested task. Decisions stay with that task, not its parent or the folder it investigates.
 
-The [digester instructions](agentoon/digestion.py) ask for both complete files. Promote only confirmed lasting restrictions, reusable facts or lessons with evidence for why they matter at this scope. Preserve valid guidance, descriptions and supporting links. Never invent rules or transfer information between scopes. One-off approvals, run details, open issues and proposals are not standing policy. Keep active or unresolved details in local `memory.md`.
+The [digester instructions](agentoon/prompts/digest.md) ask for both complete files. Promote only confirmed lasting restrictions, reusable facts or lessons with evidence for why they matter at this scope. Preserve valid guidance, descriptions and supporting links. Never invent rules or transfer information between scopes. One-off approvals, run details, open issues and proposals are not standing policy. Keep active or unresolved details in local `memory.md`.
 
 Agentoon calls a read-only provider CLI directly, even when workers use TermDeck. It preserves concurrent appends and refuses to overwrite conflicting edits or erase existing knowledge wholesale. The model handles meaning and condensation. Review the diff in Git.
+
+### Per-scope compaction
+
+```toml
+[memory]
+compact_after_chars = 20000
+growth_chars = 10000
+frequent_hours = 24
+maximum_chars = 80000
+
+[memory.scopes]
+"miner/sec" = 30000
+"tasks/filing-review" = 25000
+```
+
+The watcher checks character counts independently for each scope. If digestion is due, it takes priority. Otherwise, a full scope receives a short-term-only compaction. Raw `memory.md` remains append-only; a hidden `.memory-log` in the scope stores immutable summary generations with captured byte offsets and prefix hashes. Reads combine the latest committed summary with the unconsumed UTF-8 tail. Concurrent appends remain visible and a changed or truncated prefix causes a retry. The hidden state travels with archived folders and must be retained with the raw log. Compaction leaves long-term knowledge and Git untouched. It does not reset the maximum-age clock. Repeated compactions within `frequent_hours` raise only that scope’s limit by `growth_chars`, up to the ceiling. Set growth to zero to use fixed limits. Run `agentoon memory-stats` for JSON history in Unix seconds. The local history in `.agentoon/digests` stores sizes, hashes and thresholds without note text.
+
+Publication assumes cooperative Agentoon writers on a local POSIX filesystem. It detects observed raw-prefix and durable-knowledge edits before installation; arbitrary external edits in the final check-to-rename window and malicious parent-symlink swaps are outside this contract. If a pending knowledge installation detects a conflict, readers retain the previous summary. Restore the original durable contents and retry digestion to recover that pending generation. After an interruption following durable installation, recovery restores the memory view but does not guarantee replay of a missed Git commit or history/marker update. An interrupted reply's temporary checkpoint checks for its full framed batch after its saved byte boundary; an independent identical batch in that interval can be coalesced during recovery. Normal appends never deduplicate.
 
 Run `agentoon watch` in the foreground to check every minute or schedule `agentoon digest --due` externally. Initialization and task execution leave scheduling to you. Restart the watcher after editing settings.
 
@@ -299,3 +357,9 @@ Each scope with changed notes is due at the first of these triggers.
 - The last successful digest was 24 hours ago. Before the first digest the interval starts at the modification time of the first nonempty memory seen by the scheduler. Further edits do not restart this clock.
 
 Omit `idle_hours` or `daily_at` to disable either trigger. The rolling interval defaults to 24 hours. Empty memory and unchanged notes retained by the last digest skip the model call. The local `.agentoon/` directory holds locks and scheduling metadata, including a timestamp and checksum per scope. Git provides the history of the Markdown files.
+
+Fresh worker choices use the current provider catalog where available, including per-model supported efforts and folder pins. The directory lists newest eligible family members as recommendations; parents must still choose an exact ID and effort. Saved routes remain unchanged.
+
+The board's task activity is observational, not a timesheet. It sums only consecutive processing samples for the task's own uniquely bound TermDeck session, at most 15 seconds apart. Idle, waiting, attention and missing samples break an interval; short unobserved transitions between samples cannot be reconstructed. Unknown durations remain unset. Recent explicit milestones are retained separately from transient progress phases.
+
+Task chat sends only on an explicit submit to the task's own or nearest coordinator, never by launching a session. Worker cards show their own history and task-bound replies, not their coordinator's unrelated transcript. A checked task-local receipt ties polling to the exact prompt and coordinator; a lost HTTP receipt is recovered from that task's reservation. Drafts are browser-local and scoped to the project root and task. If delivery is unconfirmed or the coordinator changes, inspect the terminal before explicitly clearing the reservation; clearing does not retract or resend a prompt. An in-flight send cannot be cleared.

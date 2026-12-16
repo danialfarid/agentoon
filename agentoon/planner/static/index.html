@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Planner</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-main">
+    <div class="brand" id="brand" title="Back to top">
+      <span class="brand-dot"></span>
+      <h1>Planner</h1>
+      <span id="counts" class="counts"></span>
+    </div>
+    <div id="topbar-tip" class="topbar-tip"><button type="button" class="tip-text" title="Click for another"></button></div>
+    <div class="topbar-right">
+      <label class="sort-wrap" title="Sort items by">
+        <span class="sort-ico">⇅ Sort</span>
+        <select id="sort-by" class="sort-select">
+          <option value="priority">Priority</option>
+          <option value="ei">EI score</option>
+          <option value="active">Last active</option>
+          <option value="created">Last created</option>
+          <option value="manual">Manual (drag)</option>
+        </select>
+      </label>
+      <button id="btn-reorder" class="reorder-btn" title="Reorder mode — drag cards to reposition (manual sort)">⇅ Reorder</button>
+      <div id="pageview-toggle" class="pageview-toggle" title="Subtask layout"></div>
+      <label class="sprint-toggle"><input id="sprint-mode" type="checkbox"> Sprint mode</label>
+      <input id="search" class="search" type="search" placeholder="Filter by text or #tag…" autocomplete="off">
+      <button id="btn-new" class="btn btn-accent">+ New</button>
+      <button id="btn-settings" class="help-btn" title="Display settings">⚙</button>
+      <button id="btn-help" class="help-btn" title="Legend / help">?</button>
+    </div>
+  </div>
+  <div id="filterbar" class="filterbar" hidden></div>
+  <div id="sprintbar" class="sprintbar" hidden></div>
+</header>
+
+<main id="board" class="board"></main>
+
+<datalist id="all-ids"></datalist>
+<template id="tpl-section">
+  <section class="section">
+    <div class="section-head">
+      <h2 class="section-title"></h2>
+      <span class="section-count"></span>
+      <button class="btn btn-ghost btn-add-here">+ add</button>
+    </div>
+    <div class="rows"></div>
+  </section>
+</template>
+
+<script src="/static/editor/loaders.js"></script>
+<script src="/static/editor/editor.js"></script>
+<template id="planner-extension"></template>
+<script src="/static/app.js"></script>
+</body>
+</html>

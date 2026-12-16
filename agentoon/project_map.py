@@ -5,9 +5,13 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
+import psutil
+
 from agentoon.complexity import SourceMetrics
 from agentoon.config import CONFIG
-from agentoon.task_description import TaskDescription
+from agentoon.progress import Progress
+from agentoon.task_description import DESCRIPTION, TICKET, TaskDescription
+from agentoon.work_tools import Question
 from agentoon.workspace import GOAL, KNOWLEDGE, LEGACY_NAMES, SESSION, Workspace
 
 
@@ -23,9 +27,9 @@ class ProjectMap:
         self.workspace = workspace
         self.path = workspace.checked(Path("project-map.md"))
 
-    def overview(self) -> str:
+    def overview(self, current: Path | None = None) -> str:
         cached = self.workspace.read(self.path) if self.path.is_file() else ""
-        return self.render(dict(self.metrics_row.findall(cached)))
+        return self.render(dict(self.metrics_row.findall(cached)), current)
 
     def refresh(self) -> str:
         self.measure.cache_clear()
@@ -56,7 +60,19 @@ class ProjectMap:
         return f"{self.cell(scope)}|{self.cell(label.purpose)}"
 
     @staticmethod
+    def running(folder: Path) -> bool:
+        for active in folder.glob(".agentoon-run-*-*"):
+            pid = active.name.split("-", 3)[2]
+            if pid.isdecimal() and psutil.pid_exists(int(pid)):
+                return True
+        return False
+
+    @staticmethod
     def locked(folder: Path) -> bool:
+        return ProjectMap.running(folder) or ProjectMap.archiving(folder)
+
+    @staticmethod
+    def archiving(folder: Path) -> bool:
         path = folder / ".agentoon.lock"
         if not path.is_file() or path.is_symlink():
             return False
@@ -80,7 +96,7 @@ class ProjectMap:
     def status(self, folder: Path, files: list[str], description: TaskDescription | None) -> str:
         if ".follow-up" in files or self.pending_follow_up(folder):
             return "active" if self.locked(self.workspace.top_task(folder)) else "blocked"
-        if description:
+        if description and description.status != "auto":
             return description.status
         if "result.json" in files:
             return "done"
@@ -90,41 +106,68 @@ class ProjectMap:
             return "pending"
         return "unknown"
 
+    def pending_session(self, folder: Path) -> str | None:
+        receipts = [folder / ".termdeck.json"]
+        turns = folder / ".turns"
+        if turns.is_dir() and not turns.is_symlink():
+            receipts.extend(turn / ".termdeck.json" for turn in turns.iterdir()
+                            if not turn.is_symlink() and not (turn / "result.json").exists())
+        for receipt in receipts:
+            if receipt.is_file():
+                try:
+                    return json.loads(self.workspace.read(receipt))["session_id"]
+                except FileNotFoundError:
+                    continue
+        return None
+
     def tasks(self, owner: str | None) -> list[dict[str, object]]:
         root = self.workspace.root
         selected = self.workspace.package(owner) if owner is not None else None
         if selected and not self.workspace.domain_marker(selected):
             raise ValueError("Expected an existing domain or .")
         rows: list[dict[str, object]] = []
+        children: dict[Path, list[dict[str, object]]] = {}
         workers: dict[Path, list[dict[str, object]]] = {}
         for folder, files in self.workspace.folders():
             base = self.workspace.task_base(folder)
-            if not base or folder == base or GOAL not in files or (selected and selected != base.parent):
+            if not base or folder == base or (GOAL not in files and DESCRIPTION not in files and TICKET not in files) or (selected and selected != base.parent):
                 continue
             top = self.workspace.top_task(folder)
             description, _ = self.workspace.task_description(folder)
             status = self.status(folder, files, description)
+            kind, packages = self.workspace.task_ownership(folder)
+            metadata = description.model_dump(exclude_none=True, exclude={"description", "requirements"}) if description else {}
+            children[folder] = []
+            row = {**metadata, "name": self.workspace.task_name(folder), "description": self.workspace.description(folder),
+                   "owner": str(base.parent.relative_to(root)), "kind": kind, "status": status,
+                   "file": str(folder.relative_to(root) / (TICKET if TICKET in files else DESCRIPTION if description else GOAL)),
+                   "subtasks": children[folder]}
+            if Question.filename in files and (question := Question.load(self.workspace, folder)):
+                row["question"] = question.model_dump(exclude={"answer"})
+                row["answer_pending"] = bool(question.answer)
+            if ".coordinator.json" in files:
+                row["coordinator"] = json.loads(self.workspace.read(folder / ".coordinator.json"))["session_id"]
+            if Progress.filename in files and status == "active":
+                row["progress"] = self.workspace.read(folder / Progress.filename)
             if folder == top:
-                metadata = description.model_dump(exclude_none=True) if description else {}
                 agents: list[dict[str, object]] = []
-                rows.append({**metadata, "name": self.workspace.task_name(top), "description": self.workspace.description(top),
-                             "owner": str(base.parent.relative_to(root)), "status": status, "working_agents": agents})
+                rows.append({**row, "working_agents": agents})
                 if self.locked(top):
                     workers[top] = agents
+            elif folder.parent in children:
+                children[folder.parent].append(row)
             if top in workers and status in {"active", "pending"}:
-                kind, packages = self.workspace.task_ownership(folder)
                 label = self.workspace.task_label(folder, packages)
                 record: dict[str, object] = {"name": self.workspace.task_name(folder), "title": label.title,
                                              "kind": kind, "packages": packages}
-                if ".termdeck.json" in files:
-                    try:
-                        record["termdeck_session_id"] = json.loads(self.workspace.read(folder / ".termdeck.json"))["session_id"]
-                    except FileNotFoundError:
-                        continue
+                if Progress.filename in files:
+                    record["progress"] = self.workspace.read(folder / Progress.filename)
+                if session_id := self.pending_session(folder):
+                    record["termdeck_session_id"] = session_id
                 workers[top].append(record)
         return rows
 
-    def render(self, cached: dict[str, str]) -> str:
+    def render(self, cached: dict[str, str], current: Path | None = None) -> str:
         root = self.workspace.root
         domains = ["# Project map", "", "|Domain|Max CC|Backlog|Purpose|", "|---|---:|---:|---|"]
         summaries: dict[Path, tuple[str, str]] = {}
@@ -133,10 +176,14 @@ class ProjectMap:
         for folder, files in self.workspace.folders():
             name = str(folder.relative_to(root))
             if base := self.workspace.task_base(folder):
-                if folder == base or GOAL not in files:
+                if folder == base or (GOAL not in files and DESCRIPTION not in files and TICKET not in files):
+                    continue
+                if current and (folder.parent != base or folder == self.workspace.top_task(current)):
                     continue
                 description, _ = self.workspace.task_description(folder)
                 status = self.status(folder, files, description)
+                if current and status not in {"active", "blocked"}:
+                    continue
                 if status == "backlog":
                     backlog[base.parent] += 1
                 elif status != "done":
@@ -148,5 +195,8 @@ class ProjectMap:
                 summaries[folder] = (metrics, purpose)
         for folder, (metrics, purpose) in summaries.items():
             name = str(folder.relative_to(root))
-            domains.append(f"|{self.cell(name)}|{metrics}|{backlog[folder]}|{self.cell(purpose)}|")
+            count = "" if current else f"{backlog[folder]}|"
+            domains.append(f"|{self.cell(name)}|{metrics}|{count}{self.cell(purpose)}|")
+        if current:
+            domains[2:4] = ["|Domain|Max CC|Purpose|", "|---|---:|---|"]
         return "\n".join(domains + tasks)

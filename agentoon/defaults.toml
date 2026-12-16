@@ -8,6 +8,12 @@ max_children = 4
 codex_shared_cache = true
 exclude = ["git_status", "command_history", "skills", "delegation", "model_catalog", "coordinator_tools"]
 
+[memory]
+compact_after_chars = 20000
+growth_chars = 10000
+frequent_hours = 24
+maximum_chars = 80000
+
 [digestion]
 idle_hours = 4
 max_hours = 24
@@ -16,7 +22,6 @@ model = "codex:gpt-6-luna"
 effort = "medium"
 
 [tools]
-serena = true
 debugger = ["node", "~/.local/share/agent-debugger/node_modules/@debugmcp/mcp-debugger/dist/cli", "stdio", "--log-level", "warn"]
 
 [efforts]
@@ -24,5 +29,5 @@ codex = ["low", "medium", "high", "xhigh"]
 claude = ["low", "medium", "high", "xhigh"]
 
 [models]
-codex = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]
+codex = ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"]
 claude = ["haiku", "sonnet", "opus"]
