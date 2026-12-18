@@ -56,8 +56,6 @@ class Runner:
             blocks.append(sections("edit" if self.write else "inspect"))
             if self.debug:
                 blocks.append(sections("debug"))
-        if delegate:
-            blocks.extend([sections("submit" if interactive else "plan", limit=config.max_children), self.routing()])
         blocks.extend([context.role_guidance, context.project_knowledge, context.knowledge, context.memory])
         if context.kind in {"domain", "code"} and context.packages and context.packages[0].startswith("@"):
             blocks.append(f"Source root: {self.project.source_root(context.packages[0])}")
@@ -66,11 +64,12 @@ class Runner:
         elif context.kind != "ops":
             blocks.append(ProjectMap(self.project).overview(current=task))
             blocks.append(f"Task: {task.relative_to(self.project.root)}\nPackages: {json.dumps(context.packages)}")
-            if context.kind == "task" and context.packages and first:
-                blocks.append(sections("consult" if interactive else "required"))
             if not first:
                 blocks.append(sections("synthesis"))
         if delegate:
+            blocks.extend([sections("submit" if interactive else "plan", limit=config.max_children), self.routing()])
+            if context.kind == "task" and context.packages and first:
+                blocks.append(sections("consult" if interactive else "required"))
             blocks.append(json.dumps(self.project.directory(task, paths=False), ensure_ascii=False, separators=(",", ":")))
         return Instructions.join(*blocks)
 

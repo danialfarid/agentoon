@@ -401,8 +401,10 @@ class Board:
         context = self.project.context(folder)
         goal = context.goal
         directory = await asyncio.to_thread(self.project.directory, folder, paths=False)
-        request = Instructions.join(prompt, Instructions.read("routing"), context.project_knowledge, context.knowledge,
-                                    context.memory, json.dumps(directory, ensure_ascii=False, separators=(",", ":")), goal)
+        request = Instructions.join(
+            prompt, context.project_knowledge, context.knowledge, context.memory, Instructions.read("routing"),
+            json.dumps(directory, ensure_ascii=False, separators=(",", ":")), goal,
+        )
         session = await self.deck.request("sessions", {
             "project": project, "worktree_id": "root", "cwd": str(self.project.root), "title": title,
             "description": goal, "model": route.provider, "model_name": route.name + " " + route.effort,
