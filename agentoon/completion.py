@@ -1,4 +1,5 @@
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -6,6 +7,8 @@ import re
 import tempfile
 import time
 from copy import copy
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -96,17 +99,46 @@ class Completion(Schema):
             return False
         return False
 
-    def active(self, project: Workspace, task: Path) -> tuple[Path, int]:
-        from agentoon.work_tools import Question
+    @staticmethod
+    @contextmanager
+    def question_guard(project: Workspace, task: Path) -> Iterator[None]:
+        path = project.checked(task.relative_to(project.root) / ".question.lock")
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
+    def receipt(self, project: Workspace, task: Path) -> dict[str, object]:
+        pending = self.path(project, task).parent / ".termdeck.json"
+        receipt = json.loads(project.read(pending))
+        self.verify(receipt)
+        return receipt
+
+    def recover_retirement(self, project: Workspace, task: Path, receipt: dict[str, object]) -> None:
+        retired = receipt.get("retired_question", receipt.get("answered_question"))
+        if retired is None:
+            return
+        if (not isinstance(retired, dict) or type(retired.get("round")) is not int or retired["round"] < 0
+                or retired["round"] + 1 != self.round(receipt)
+                or not isinstance(retired.get("token"), str) or not retired["token"]):
+            raise ValueError("Invalid retired question")
+        self.retire_question(project, task, retired["round"], retired["token"])
+
+    def active(self, project: Workspace, task: Path) -> tuple[Path, int]:
         pending = self.path(project, task).parent / ".termdeck.json"
         for _ in range(20):
             if pending.exists():
                 break
             time.sleep(0.1)
+        with self.question_guard(project, task):
+            return self.active_locked(project, task)
+
+    def active_locked(self, project: Workspace, task: Path) -> tuple[Path, int]:
+        from agentoon.work_tools import Question
+
         reply = self.path(project, task)
-        receipt = json.loads(project.read(pending))
-        self.verify(receipt)
+        receipt = self.receipt(project, task)
+        self.recover_retirement(project, task, receipt)
         round_number = self.round(receipt)
         checkpoint = reply.parent / reply.name.removeprefix(".").removesuffix(".reply")
         description, _ = project.task_description(task)
@@ -130,6 +162,11 @@ class Completion(Schema):
         return reply.parent / f".decision-{self.request}-{round_number}"
 
     def publish(self, project: Workspace, task: Path, round_number: int, files: dict[str, str]) -> None:
+        with self.question_guard(project, task):
+            self.publish_locked(project, task, round_number, files)
+        self.recover(project, task, round_number)
+
+    def publish_locked(self, project: Workspace, task: Path, round_number: int, files: dict[str, str]) -> None:
         reply = self.path(project, task)
         decision = project.checked(self.decision(reply, round_number).relative_to(project.root))
         stage = Path(tempfile.mkdtemp(prefix=".decision-stage-", dir=reply.parent))
@@ -137,7 +174,7 @@ class Completion(Schema):
             for name, contents in files.items():
                 (stage / name).write_text(contents, encoding="utf-8")
             (stage / "kind").write_text("question" if "question" in files else "reply", encoding="utf-8")
-            current_reply, current_round = self.active(project, task)
+            current_reply, current_round = self.active_locked(project, task)
             if current_reply != reply or current_round != round_number:
                 raise ValueError("Stale answer round")
             if "proof" in files:
@@ -154,7 +191,6 @@ class Completion(Schema):
                 if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
                     raise ValueError("Request already has a decision") from error
                 raise
-            self.recover(project, task, round_number)
         finally:
             if stage.exists():
                 for name in (*files, "kind", "repair"):
@@ -162,6 +198,9 @@ class Completion(Schema):
                 stage.rmdir()
 
     def recover(self, project: Workspace, task: Path, round_number: int) -> None:
+        self.recover_locked(project, task, round_number, question_locked=False)
+
+    def recover_locked(self, project: Workspace, task: Path, round_number: int, *, question_locked: bool = True) -> None:
         from agentoon.work_tools import Question
 
         reply = self.path(project, task)
@@ -172,6 +211,16 @@ class Completion(Schema):
             return
         kind = (decision / "kind").read_text(encoding="utf-8")
         if kind == "question":
+            source = project.checked((decision / "question").relative_to(project.root))
+            try:
+                original = Question.model_validate_json(project.read(source))
+            except FileNotFoundError:
+                self.recoverable(project, reply, decision, round_number)
+                return
+            if original.number is not None and not question_locked:
+                with self.question_guard(project, task):
+                    self.recover_locked(project, task, round_number)
+                return
             targets = (("question", task / Question.filename),)
         elif kind == "reply":
             targets = (("proof", reply.with_suffix(".accepted.json")), ("reply", reply))
@@ -251,10 +300,17 @@ class Completion(Schema):
 
         reply = self.path(project, task)
         source = project.checked((self.decision(reply, round_number) / "question").relative_to(project.root))
-        source.unlink(missing_ok=True)
+        try:
+            original = Question.model_validate_json(project.read(source))
+        except FileNotFoundError:
+            pass
+        else:
+            if original.token != token:
+                raise ValueError("Question retirement does not match its decision")
+            source.unlink(missing_ok=True)
         question = Question.load(project, task)
         if question and question.token == token:
-            (task / Question.filename).unlink(missing_ok=True)
+            project.checked(task.relative_to(project.root) / Question.filename).unlink(missing_ok=True)
 
     def retire_reply(self, project: Workspace, task: Path, round_number: int) -> None:
         reply = self.path(project, task)

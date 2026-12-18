@@ -45,7 +45,7 @@ class AssignmentRouteTest(unittest.TestCase):
     def test_legacy_receipt_without_task_config_uses_saved_route(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            Workspace.initialize(root)
+            Workspace.initialize(root, legacy_tasks=True)
             task = root / "tasks" / "legacy"
             task.mkdir()
             (task / "task.md").write_text("goal", encoding="utf-8")
@@ -59,7 +59,7 @@ class AssignmentRouteTest(unittest.TestCase):
     def test_checkpoint_and_bound_reply_survive_catalog_change(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            Workspace.initialize(root)
+            Workspace.initialize(root, legacy_tasks=True)
             package = root / "example"
             package.mkdir()
             (package / "knowledge.md").write_text("domain", encoding="utf-8")

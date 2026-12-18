@@ -9,8 +9,8 @@ from agentoon.workspace import Workspace
 def test_parallel_scope_memory_creation(tmp_path: Path) -> None:
     with ThreadPoolExecutor(max_workers=16) as executor:
         list(executor.map(Workspace.create_memory, [tmp_path] * 64))
-    assert (tmp_path / "memory.md").read_bytes() == b""
-    assert (tmp_path / "knowledge.md").read_bytes() == b""
+    assert (tmp_path / ".oo" / "memory.md").read_bytes() == b""
+    assert (tmp_path / ".oo" / "knowledge.md").read_bytes() == b""
 
 
 def test_creation_preserves_legacy_and_detects_conflicts(tmp_path: Path) -> None:
@@ -36,7 +36,7 @@ def test_creation_rejects_dangling_legacy_symlink(tmp_path: Path) -> None:
 
 
 def make_workspace(tmp_path: Path) -> Workspace:
-    Workspace.initialize(tmp_path)
+    Workspace.initialize(tmp_path, legacy_tasks=True)
     return Workspace(tmp_path)
 
 
@@ -46,7 +46,7 @@ def test_parallel_appends_preserve_all_and_identical(tmp_path: Path) -> None:
         list(executor.map(lambda number: workspace.append_memory(tmp_path, f"note-{number}"), range(100)))
     workspace.append_memory(tmp_path, "same")
     workspace.append_memory(tmp_path, "same")
-    text = (tmp_path / "memory.md").read_text()
+    text = (tmp_path / ".oo" / "memory.md").read_text()
     assert all(text.count(f"\nnote-{number}\n") == 1 for number in range(100))
     assert text.count("\nsame\n") == 2
 
@@ -54,7 +54,7 @@ def test_parallel_appends_preserve_all_and_identical(tmp_path: Path) -> None:
 def test_append_single_checked_write_without_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
     workspace = make_workspace(tmp_path)
-    (tmp_path / "memory.md").write_text("missing newline", encoding="utf-8")
+    (tmp_path / ".oo" / "memory.md").write_text("missing newline", encoding="utf-8")
     original = os.write
     writes: list[bytes] = []
     def write(descriptor: int, data: bytes) -> int:
@@ -67,7 +67,7 @@ def test_append_single_checked_write_without_read(tmp_path: Path, monkeypatch: p
         guarded.setattr(Path, "read_text", lambda path, *args, **kwargs: pytest.fail("text read during append"))
         workspace.append_memory(tmp_path, "é")
     assert writes == ["\né\n".encode()]
-    assert (tmp_path / "memory.md").read_text() == "missing newline\né\n"
+    assert (tmp_path / ".oo" / "memory.md").read_text() == "missing newline\né\n"
 
 
 def test_short_write_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -86,14 +86,14 @@ def test_generations_preserve_tail_and_check_raw(tmp_path: Path) -> None:
     first = log.snapshot()
     workspace.append_memory(tmp_path, "late")
     log.publish(first, "brief")
-    assert workspace.read(tmp_path / "memory.md") == "brief\nlate"
+    assert workspace.read(tmp_path / ".oo" / "memory.md") == "brief\nlate"
     second = log.snapshot()
     log.publish(second, "", "durable")
-    assert workspace.read(tmp_path / "memory.md") == ""
-    assert (tmp_path / "knowledge.md").read_text() == "durable\n"
+    assert workspace.read(tmp_path / ".oo" / "memory.md") == ""
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == "durable\n"
     workspace.append_memory(tmp_path, "new")
     assert log.snapshot().text == "new"
-    (tmp_path / "memory.md").write_text("corrupt", encoding="utf-8")
+    (tmp_path / ".oo" / "memory.md").write_text("corrupt", encoding="utf-8")
     with pytest.raises(MemoryConflict):
         log.snapshot()
 
@@ -108,9 +108,9 @@ def test_competing_and_stale_publishers(tmp_path: Path) -> None:
     log.publish(first, "winner")
     with pytest.raises(MemoryConflict):
         log.publish(second, "loser", "must not install")
-    assert (tmp_path / "knowledge.md").read_text() == ""
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == ""
     stale = log.snapshot()
-    (tmp_path / "knowledge.md").write_text("manual")
+    (tmp_path / ".oo" / "knowledge.md").write_text("manual")
     with pytest.raises(MemoryConflict):
         log.publish(stale, "bad")
     assert log.snapshot().text == "winner"
@@ -128,14 +128,14 @@ def test_pending_recovery_and_conflict(tmp_path: Path, monkeypatch: pytest.Monke
         log.publish(captured, "summary", "knowledge")
     assert log.snapshot().text == "notes"
     workspace.append_memory(tmp_path, "late before installation")
-    (tmp_path / "knowledge.md").write_text("manual")
+    (tmp_path / ".oo" / "knowledge.md").write_text("manual")
     with pytest.raises(MemoryConflict):
         real_recover()
-    (tmp_path / "knowledge.md").write_text("")
+    (tmp_path / ".oo" / "knowledge.md").write_text("")
     real_recover()
     real_recover()
     assert log.snapshot().text == "summary\nlate before installation"
-    assert (tmp_path / "knowledge.md").read_text() == "knowledge\n"
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == "knowledge\n"
 
 
 def test_interrupted_reply_recovery_and_normal_duplicates(tmp_path: Path) -> None:
@@ -152,10 +152,10 @@ def test_interrupted_reply_recovery_and_normal_duplicates(tmp_path: Path) -> Non
     checkpoint.write_text(json.dumps({"batches": expected, "done": 0, "boundary": 0}))
     workspace.append_memory(tmp_path, note)
     runner.record_memory(reply, [(tmp_path, note)])
-    assert (tmp_path / "memory.md").read_text().count(note) == 1
+    assert (tmp_path / ".oo" / "memory.md").read_text().count(note) == 1
     checkpoint.unlink()
     runner.record_memory(reply, [(tmp_path, note)])
-    assert (tmp_path / "memory.md").read_text().count(note) == 2
+    assert (tmp_path / ".oo" / "memory.md").read_text().count(note) == 2
 
 
 def test_mocked_compact_digest_late_and_context_stats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,9 +183,9 @@ def test_mocked_compact_digest_late_and_context_stats(tmp_path: Path, monkeypatc
     history = MemoryStats(workspace, tmp_path)
     captured = workspace.memory_log(tmp_path).snapshot()
     assert asyncio.run(digester.compact(tmp_path, captured.text, history, captured))
-    assert workspace.read(tmp_path / "memory.md") == "short\nlate compact"
+    assert workspace.read(tmp_path / ".oo" / "memory.md") == "short\nlate compact"
     assert asyncio.run(digester.process(tmp_path))
-    assert workspace.read(tmp_path / "memory.md") == "late digest"
+    assert workspace.read(tmp_path / ".oo" / "memory.md") == "late digest"
     assert workspace.notes([tmp_path], ("memory.md",)).endswith("late digest")
     assert MemoryStats(workspace, tmp_path).summary()["characters"] == len("late digest")
     assert commits == [["knowledge.md"]]
@@ -218,11 +218,11 @@ def test_changed_prefix_rejected_before_publication(tmp_path: Path) -> None:
     workspace.append_memory(tmp_path, "captured")
     log = workspace.memory_log(tmp_path)
     captured = log.snapshot()
-    (tmp_path / "memory.md").write_text("changed")
+    (tmp_path / ".oo" / "memory.md").write_text("changed")
     with pytest.raises(MemoryConflict):
         log.publish(captured, "summary", "knowledge")
     assert not log.generations()
-    assert (tmp_path / "knowledge.md").read_text() == ""
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == ""
 
 
 def test_archive_review_preserves_concurrent_owner_append(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -270,15 +270,15 @@ def test_corrupted_summary_is_not_silently_used(tmp_path: Path) -> None:
 def test_legacy_paths_context_and_stats(tmp_path: Path) -> None:
     from agentoon.memory_stats import MemoryStats
     workspace = make_workspace(tmp_path)
-    (tmp_path / "memory.md").rename(tmp_path / "mem-st.md")
-    (tmp_path / "knowledge.md").rename(tmp_path / "mem-lt.md")
+    (tmp_path / ".oo" / "memory.md").rename(tmp_path / "mem-st.md")
+    (tmp_path / ".oo" / "knowledge.md").rename(tmp_path / "mem-lt.md")
     workspace.append_memory(tmp_path, "old source")
     log = workspace.memory_log(tmp_path)
     log.publish(log.snapshot(), "legacy summary")
     workspace.append_memory(tmp_path, "new")
     assert workspace.notes([tmp_path], ("memory.md",)) == "[mem-st.md]\nlegacy summary\nnew"
     assert MemoryStats(workspace, tmp_path).summary()["characters"] == len("legacy summary\nnew")
-    assert not (tmp_path / "memory.md").exists()
+    assert not (tmp_path / ".oo" / "memory.md").exists()
 
 
 def test_replay_with_intervening_batches(tmp_path: Path) -> None:
@@ -295,7 +295,7 @@ def test_replay_with_intervening_batches(tmp_path: Path) -> None:
     workspace.append_memory(tmp_path, "reply")
     workspace.append_memory(tmp_path, "later")
     runner.record_memory(reply, [(tmp_path, "reply")])
-    assert (tmp_path / "memory.md").read_text().count("reply") == 1
+    assert (tmp_path / ".oo" / "memory.md").read_text().count("reply") == 1
 
 
 def test_interrupted_install_is_invisible_until_recovered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -309,7 +309,7 @@ def test_interrupted_install_is_invisible_until_recovered(tmp_path: Path, monkey
         log.publish(log.snapshot(), "summary", "new knowledge")
     workspace.append_memory(tmp_path, "late after installation")
     assert log.snapshot().text == "original\n\nlate after installation"
-    assert (tmp_path / "knowledge.md").read_text() == "new knowledge\n"
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == "new knowledge\n"
     monkeypatch.setattr(log, "mark_installed", original_mark)
     log.recover()
     assert log.snapshot().text == "summary\nlate after installation"
@@ -346,7 +346,7 @@ def test_skip_is_bound_to_operation_and_consumed_offset(
     log.publish(log.snapshot(), "", operation=operation)
     workspace.append_memory(tmp_path, text)
     digester = Digester(workspace)
-    marker = digester.marker(tmp_path, (tmp_path / "memory.md").stat().st_mtime)
+    marker = digester.marker(tmp_path, (tmp_path / ".oo" / "memory.md").stat().st_mtime)
     marker.write_text(digester.fingerprint(text))
     history = MemoryStats(workspace, tmp_path)
     history.record("compact", len(text), len(text), digester.fingerprint(text))
@@ -399,8 +399,8 @@ def test_sidecar_symlinks_rejected_without_touching_outside(tmp_path: Path, part
     with pytest.raises(MemoryConflict):
         log.publish(captured, "replacement", "knowledge", operation="digest")
     assert sentinel.read_text() == "untouched"
-    assert (tmp_path / "knowledge.md").read_text() == ""
-    assert (tmp_path / "memory.md").read_text().strip() == "original"
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == ""
+    assert (tmp_path / ".oo" / "memory.md").read_text().strip() == "original"
 
 
 def test_damaged_pending_or_summary_cannot_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,12 +416,12 @@ def test_damaged_pending_or_summary_cannot_install(tmp_path: Path, monkeypatch: 
     pending.write_text("tampered")
     with pytest.raises(MemoryConflict, match="Pending knowledge changed"):
         recover()
-    assert (tmp_path / "knowledge.md").read_text() == ""
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == ""
     pending.write_text("new knowledge\n")
     (directory / "summary").write_text("tampered")
     with pytest.raises(MemoryConflict, match="summary changed"):
         recover()
-    assert (tmp_path / "knowledge.md").read_text() == ""
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == ""
     assert pending.read_text() == "new knowledge\n"
 
 
@@ -484,5 +484,5 @@ def test_concurrent_recovery_helpers_single_use_pending(
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(lambda _: recover(), range(2)))
-    assert (tmp_path / "knowledge.md").read_text() == "knowledge\n"
+    assert (tmp_path / ".oo" / "knowledge.md").read_text() == "knowledge\n"
     assert log.snapshot().text == "summary\nlate"

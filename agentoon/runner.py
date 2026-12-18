@@ -5,10 +5,13 @@ import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from copy import copy
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 from uuid import uuid4
+
+from pydantic import TypeAdapter
 
 from agentoon.code_tools import CodeTools
 from agentoon.completion import Completion
@@ -35,42 +38,50 @@ class Runner:
         self.debug = debug
         self.slots = asyncio.Semaphore(project.config.parallelism)
 
-    @staticmethod
-    def routing() -> str:
-        return Instructions.read("routing")
+    def routing(self) -> str:
+        return Instructions.read("routing", root=self.project.root)
 
-    def context_prefix(self, task: Path, context: Context, first: bool = True, final: bool = False) -> str:
-        from agentoon.project_map import ProjectMap
-
-        sections = Instructions.read
-        config = self.project.config
+    def can_delegate(self, task: Path, context: Context, final: bool) -> bool:
         depth = len(task.relative_to(self.project.top_task(task)).parts)
-        delegate = context.kind in {"task", "domain"} and not final and depth < config.max_depth
+        return context.kind in {"task", "domain"} and not final and depth < self.project.config.max_depth
+
+    def role_instructions(self, task: Path, context: Context, first: bool = True, final: bool = False) -> str:
+        sections = partial(Instructions.read, root=self.project.root)
         interactive = self.project.backend == "termdeck"
-        blocks = [sections("common"), sections("memory"), sections("completion" if interactive else "response")]
+        blocks = [sections("operations" if context.kind == "ops" else context.kind)]
+        if context.kind in {"task", "domain"}:
+            blocks.append(sections("memory"))
+        blocks.append(sections("completion" if interactive else "response"))
         if interactive:
             blocks.append(sections("question"))
-        if context.kind != "ops":
-            blocks.append(sections(context.kind))
         if context.kind == "code":
             blocks.append(sections("edit" if self.write else "inspect"))
             if self.debug:
                 blocks.append(sections("debug"))
+        if not first:
+            blocks.append(sections("synthesis"))
+        if self.can_delegate(task, context, final):
+            blocks.append(sections("specialists"))
+            blocks.append(sections("submit" if interactive else "plan", limit=self.project.config.max_children))
+            blocks.append(self.routing())
+            if context.kind == "task" and context.packages and first:
+                blocks.append(sections("consult" if interactive else "required"))
+        return Instructions.join(*blocks)
+
+    def context_prefix(self, task: Path, context: Context, first: bool = True, final: bool = False) -> str:
+        blocks = [context.project_instructions]
+        if context.kind == "code":
+            blocks.append(Instructions.design_skills())
         blocks.extend([context.role_guidance, context.project_knowledge, context.knowledge, context.memory])
         if context.kind in {"domain", "code"} and context.packages and context.packages[0].startswith("@"):
             blocks.append(f"Source root: {self.project.source_root(context.packages[0])}")
+        blocks.append(self.project.prompt_identity(task))
         if context.kind == "reader":
             blocks.append(f"Source package: {context.packages[0]}")
-        elif context.kind != "ops":
-            blocks.append(ProjectMap(self.project).overview(current=task))
-            blocks.append(f"Task: {task.relative_to(self.project.root)}\nPackages: {json.dumps(context.packages)}")
-            if not first:
-                blocks.append(sections("synthesis"))
-        if delegate:
-            blocks.extend([sections("submit" if interactive else "plan", limit=config.max_children), self.routing()])
-            if context.kind == "task" and context.packages and first:
-                blocks.append(sections("consult" if interactive else "required"))
-            blocks.append(json.dumps(self.project.directory(task, paths=False), ensure_ascii=False, separators=(",", ":")))
+        elif context.packages:
+            blocks.append(f"Packages: {json.dumps(context.packages)}")
+        if self.can_delegate(task, context, final):
+            blocks.append(self.project.prompt_directory(task))
         return Instructions.join(*blocks)
 
     @staticmethod
@@ -87,11 +98,12 @@ class Runner:
         tools = CodeTools(self.project.root, self.project.config.tools, self.write and context.kind == "code",
                           self.debug and context.kind == "code", source=source,
                           operations_only=context.kind in {"task", "ops", "reader"})
+        tools.add_role_integrations(context.kind)
         owner = self.project.task_name(task)
         if context.kind == "reader":
             tools.add_reader(self.project.root, owner)
         else:
-            privileged = self.write and self.deck is not None and self.deck.full_access and context.kind in {"ops", "code"}
+            privileged = self.write and self.deck is not None and self.deck.full_access and context.kind == "ops"
             tools.add_operations(self.project.root, owner, privileged)
         if self.project.backend == "termdeck":
             server = "agentoon_reader" if context.kind == "reader" else "agentoon_ops"
@@ -117,12 +129,14 @@ class Runner:
             Workspace.save(task / ASSIGNMENT, assignment.model_dump_json())
         return route
 
-    async def preview(self, task: Path, context: Context) -> None:
+    async def preview(self, task: Path, context: Context, *, original: bool = False) -> None:
         route = (self.project.session(task).route if (task / SESSION).exists()
                  else self.route(task, context, preview=True))
         await Providers.direct(self.project.root, route, self.prompt(context), self.write and context.kind == "code",
                                self.code_tools(context, task), native_memory=self.project.config.native_memory, preview=True,
-                               settings=self.project.config.prompt, context_prefix=self.context_prefix(task, context),
+                               settings=None if original else self.project.config.prompt, original=original,
+                               role_instructions="" if original else self.role_instructions(task, context),
+                               context_prefix="" if original else self.context_prefix(task, context),
                                cache_scope=context.cache_scope)
 
     async def ask(self, task: Path, reply: Path, results: dict[str, str] | None = None, final: bool = False) -> Plan | Result:
@@ -134,12 +148,13 @@ class Runner:
                 context.follow_up = task.name
             termdeck = self.project.backend == "termdeck"
             completion = Completion.prepare(self.project, task, reply, results is None, final, self.write) if termdeck else None
-            if reply.exists() and not (termdeck and (reply.parent / ".termdeck.json").exists()):
+            cached = reply.exists() and not (termdeck and (reply.parent / ".termdeck.json").exists())
+            session = None
+            if cached:
                 text = self.project.read(reply)
             else:
                 prompt = self.prompt(context, results)
                 prefix = self.context_prefix(task, context, results is None, final)
-                session = None
                 if context.kind == "domain" or (context.kind == "code" and len(context.packages) == 1):
                     session = self.domain_session(task, context)
                 route = session.route if session else self.route(task, context)
@@ -154,17 +169,21 @@ class Runner:
                         self.project.verbose, settings=self.project.config.prompt, deck=self.deck,
                         label=self.project.task_label(task, context.packages), kind=context.kind, slots=self.slots, completion=completion,
                         executable=self.project.config.tools.termdeck, context_prefix=prefix, cache_scope=context.cache_scope,
+                        role_instructions=self.role_instructions(task, context, results is None, final),
                     )
                 else:
                     text = await Providers.direct(
                         self.project.root, route, prompt, allow_edits, tools, session, native_memory,
                         self.project.verbose, settings=self.project.config.prompt, context_prefix=prefix,
-                        cache_scope=context.cache_scope,
+                        role_instructions=self.role_instructions(task, context, results is None, final), cache_scope=context.cache_scope,
                     )
-                    if session:
-                        Workspace.save(task / SESSION, session.model_dump_json())
-                    Workspace.save(reply, text)
-            data = json.loads(text.strip().removeprefix("```json").removesuffix("```").strip())
+            data = TypeAdapter(dict[str, object]).validate_json(text.strip().removeprefix("```json").removesuffix("```").strip())
+            if not cached and not termdeck:
+                if any(data.get(field) for field in ("memory", "memory_updates", "package_memory")):
+                    raise ValueError("Only tasks and domain owners can record notes through remember")
+                if session:
+                    Workspace.save(task / SESSION, session.model_dump_json())
+                Workspace.save(reply, text)
             trusted = Completion.accepted(self.project, task, reply, text, results is None, final, self.write)
             return self.validate_response(task, context, data, results is None, final, trusted=trusted)
 
@@ -223,9 +242,11 @@ class Runner:
             packages = context.packages if step.packages is None else step.packages
             if step.kind is None:
                 raise ValueError("Specify a kind for each child task")
-            if step.kind == "code":
-                if context.kind != "domain" or packages != context.packages:
-                    raise ValueError("Only the owning domain can request its own coder")
+            if step.kind in {"code", "reader"}:
+                if context.kind != "domain" or len(packages) != 1 or packages != context.packages:
+                    raise ValueError("Only the owning domain can request its own reader or coder")
+                if step.kind == "reader" and not step.packages:
+                    raise ValueError("Specify the owning package for the reader")
             elif step.kind == "domain":
                 if len(packages) != 1:
                     raise ValueError("Specify exactly one package per domain request")
@@ -233,9 +254,6 @@ class Runner:
                 if owner in delegated or (context.kind == "domain" and owner == self.project.package(context.packages[0])):
                     raise ValueError("Combine related questions for a domain in one request")
                 delegated.add(owner)
-            elif step.kind == "reader":
-                if not step.packages or len(step.packages) != 1:
-                    raise ValueError("Specify exactly one package per reader request")
             elif step.kind == "ops":
                 if step.packages:
                     raise ValueError("Ops workers take a goal without package ownership")
@@ -267,6 +285,9 @@ class Runner:
                 else:
                     if available is None:
                         available = self.project.config.fresh_available(self.project.termdeck_port)
+                    if step.effort is None and step.model in available:
+                        efforts = available[step.model]
+                        step.effort = "medium" if "medium" in efforts else efforts[0]
                     assignment = self.project.validate_choice(folder, step, available)
                     step.model, step.effort = assignment.model, assignment.effort
         return delegated
@@ -364,6 +385,8 @@ class Runner:
         assignment = self.project.assignment(folder, local)
         if assignment:
             local.model, local.effort = assignment.model, assignment.effort
+        if step.effort is None and step.model == local.model:
+            step.effort = local.effort
         expected = Scope(kind=step.kind, packages=step.packages, model=step.model, effort=step.effort)
         if self.project.read(folder / GOAL) != step.goal or local != expected:
             raise ValueError(f"Existing task disagrees with plan: {folder}")
@@ -457,6 +480,24 @@ class Runner:
                 raise ValueError("This task is being finished or archived")
             yield
 
+    def delegated_pending_state(self, task: Path) -> Path:
+        if (task / ".termdeck.json").is_file() and not (task / "result.json").exists():
+            return task
+        turns = self.project.checked(task.relative_to(self.project.root) / ".turns")
+        pending = [turn for turn in turns.glob("*") if not turn.is_symlink() and turn.is_dir()
+                   and (turn / ".termdeck.json").is_file() and not (turn / "result.json").exists()]
+        if not pending:
+            raise ValueError("No live worker receipt to reattach")
+        if len(pending) > 1:
+            raise ValueError("Multiple pending worker turns")
+        return pending[0]
+
+    async def reattach_delegated(self, task: Path) -> Result:
+        with self.report_activity(task):
+            state = self.delegated_pending_state(task)
+            self.validate_checkpoints(task, state)
+            return await self.solve_steps(task, state)
+
     async def run(self, task: Path, action: Literal["run", "resume", "follow-up"], goal: str | None = None) -> Result:
         with self.report_activity(task):
             pending = task / ".follow-up"
@@ -476,6 +517,8 @@ class Runner:
             if self.project.config.native_memory:
                 settings["native_memory"] = True
             if action == "resume":
+                if not execution.is_file():
+                    raise ValueError("No saved run settings; resume the delegated domain that owns this worker")
                 if json.loads(self.project.read(execution)) != settings:
                     raise ValueError("Resume with the original backend, native memory, write and debug settings")
                 self.validate_checkpoints(task, state)

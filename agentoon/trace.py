@@ -17,7 +17,9 @@ from uuid import NAMESPACE_URL, uuid5
 from aiohttp import ClientSession, ClientTimeout, web
 
 from agentoon.config import Prompt, Provider
+from agentoon.instructions import Instructions
 from agentoon.prompt_filter import PromptFilter
+from agentoon.permission_prompt import PermissionPrompt
 
 
 class PromptTrace:
@@ -27,14 +29,17 @@ class PromptTrace:
     secret = re.compile(r"(?i)(bearer\s+|\bsk-(?:proj-|ant-)?)[a-z0-9._~-]{16,}")
 
     def __init__(self, provider: Provider, preview: bool = False, settings: Prompt | None = None,
-                 *, tool_free: bool = False, trace_file: bool = False, context_prefix: str = "",
-                 project: Path | None = None, cache_scope: tuple[str, ...] = ()) -> None:
-        self.filter = PromptFilter(settings, tool_free=tool_free)
+                 *, permission: str = "default", tool_free: bool = False, trace_file: bool = False, context_prefix: str = "",
+                 role_instructions: str = "", project: Path | None = None, cache_scope: tuple[str, ...] = ()) -> None:
+        self.filter = PromptFilter(settings, tool_free=tool_free, permission=permission if role_instructions else None)
         self.cache_namespace = (
             uuid5(NAMESPACE_URL, json.dumps(["agentoon", project.resolve().as_uri(), *cache_scope]))
             if provider == "codex" and project and context_prefix and cache_scope
             and (settings is None or settings.codex_shared_cache) else None
         )
+        if role_instructions:
+            role_instructions = Instructions.join(role_instructions, PermissionPrompt.prefix(provider, permission, project))
+        self.role_instructions = role_instructions
         self.context_prefix = context_prefix
         self.trace_file = trace_file
         self.output: TextIO | None = None
@@ -56,7 +61,7 @@ class PromptTrace:
     def upstream(self) -> str:
         if self.provider == "codex":
             return self.codex_proxy() or "https://chatgpt.com/backend-api/codex"
-        return os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+        return os.environ.get("AGENTOON_CLAUDE_UPSTREAM") or os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
 
     async def receive(self, request: web.Request) -> web.StreamResponse:
         body = await request.read()
@@ -67,6 +72,8 @@ class PromptTrace:
             data = json.loads(body)
             removed = self.filter.apply(self.provider, data)
             before = len(body)
+            if self.role_instructions:
+                self.filter.add_instructions(self.provider, data, self.role_instructions)
             if self.context_prefix:
                 self.filter.prepend_context(self.provider, data, self.context_prefix)
             if self.cache_namespace:
@@ -74,15 +81,15 @@ class PromptTrace:
                 data["prompt_cache_key"] = identifier
                 headers = {k: v for k, v in headers.items() if k.lower() != "session-id"}
                 headers["session-id"] = identifier
-            if removed or self.context_prefix:
+            if removed or self.context_prefix or self.role_instructions:
                 body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
             self.count += 1
             if self.verbose:
                 prompt = {key: value for key, value in data.items() if key in self.fields}
                 record = {"provider": self.provider, "request": self.count, "removed": removed,
                           "bytes_before": before, "bytes_after": len(body), "prompt": prompt}
-                if self.context_prefix:
-                    prefix = self.context_prefix.encode()
+                if self.context_prefix or self.role_instructions:
+                    prefix = (self.role_instructions + self.context_prefix).encode()
                     record.update(context_bytes=len(prefix), context_sha256=hashlib.sha256(prefix).hexdigest())
                 if self.cache_namespace:
                     record["cache_scope"] = hashlib.sha256(identifier.encode()).hexdigest()[:12]
@@ -108,7 +115,7 @@ class PromptTrace:
     @asynccontextmanager
     async def listen(self, verbose: bool) -> AsyncIterator[str | None]:
         self.verbose = verbose or self.preview
-        if not self.verbose and not self.filter.exclude and not self.context_prefix:
+        if not self.verbose and not self.filter.exclude and not self.context_prefix and not self.role_instructions:
             yield None
             return
         app = web.Application(client_max_size=0)

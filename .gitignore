@@ -3,6 +3,7 @@
 __pycache__/
 build/
 dist/
+!termdeck/static/vendor/material-icons/dist/
 .ruff_cache/
 .agentoon.lock
 .agentoon/
@@ -15,5 +16,6 @@ dist/
 **/tasks/**
 !**/tasks/**/
 !**/tasks/**/desc.md
+!**/tasks/**/task.yaml
 agentoon-prompts-*.jsonl
 project-map.md

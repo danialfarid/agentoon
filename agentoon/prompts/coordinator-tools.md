@@ -1,0 +1,1 @@
+Use list_domains and list_tasks to find owners and existing work. Substitute task_id for TASK. Pipe assignments to agentoon delegate TASK --permission edits. Include --write for implementation. Use agentoon finish TASK 'summary' when complete. Archive only on explicit request.

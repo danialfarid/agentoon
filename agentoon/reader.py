@@ -1,4 +1,6 @@
+import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 from agentoon.work_tools import WorkTools
@@ -6,6 +8,7 @@ from agentoon.workspace import Workspace
 
 
 class Reader:
+    max_search_bytes = 16 * 1024 * 1024
     max_line_bytes = 4 * 1024 * 1024
     max_excerpt_chars = 6000
     max_line_chars = 500
@@ -16,6 +19,7 @@ class Reader:
         if kind != "reader":
             raise ValueError("Expected a reader task")
         self.project = project
+        self.scoped = project.is_request(folder)
         self.package = project.source_root(packages[0])
         self.work = WorkTools(project, folder)
 
@@ -32,9 +36,66 @@ class Reader:
         if path.is_absolute() or any(part.startswith(".") for part in relative.parts):
             raise ValueError("Use a visible package-relative path")
         candidate = self.project.checked(relative)
+        if self.scoped and any(self.project.domain_marker(parent) for parent in candidate.parents
+                               if parent != self.package and parent.is_relative_to(self.package)):
+            raise ValueError("Ask the nested domain to investigate its code")
         if self.project.task_base(candidate) or not candidate.is_file():
             raise ValueError("Expected a regular source file outside task storage")
         return candidate
+
+    def files(self, pattern: str) -> Iterator[Path]:
+        excluded = {"tasks", "node_modules", "__pycache__", "vendor", "dist", "build", *self.project.config.exclude_dirs}
+        for directory, folders, files in os.walk(self.package, onerror=self.walk_error):
+            folders[:] = sorted(name for name in folders if not name.startswith(".") and name not in excluded
+                                and not (self.scoped and self.project.domain_marker(Path(directory, name))))
+            for name in sorted(files):
+                path = Path(directory, name)
+                relative = path.relative_to(self.package)
+                if (not name.startswith(".") and relative.match(pattern) and not path.is_symlink()
+                        and path.is_file()):
+                    yield relative
+
+    @staticmethod
+    def walk_error(error: OSError) -> None:
+        raise error
+
+    def find_code(self, match: str = "", pattern: str = "*", offset: int = 0) -> str:
+        if not pattern or not Path(pattern).parts or offset < 0 or len(match) > self.max_line_chars or "\n" in match or "\r" in match:
+            raise ValueError("Use a file glob, a single literal and a nonnegative result offset")
+        results: list[str] = []
+        size = 0
+        skipped = 0
+        needle = match.encode()
+        for relative in self.files(pattern):
+            path = self.source(str(relative))
+            entry = str(relative)
+            if needle:
+                if path.stat().st_size > self.max_search_bytes:
+                    skipped += 1
+                    continue
+                with path.open("rb") as source:
+                    data = source.read(self.max_search_bytes + 1)
+                if b"\x00" in data or len(data) > self.max_search_bytes:
+                    skipped += 1
+                    continue
+                index = data.find(needle)
+                if index < 0:
+                    continue
+                line = data.count(b"\n", 0, index) + 1
+                entry += f":{line}"
+            if offset:
+                offset -= 1
+                continue
+            if len(results) >= 60 or size + len(entry) > self.max_excerpt_chars - 150:
+                results.append("More matches. Increase offset by the number of returned files.")
+                break
+            results.append(entry)
+            size += len(entry) + 1
+        if not results:
+            results.append("No matching files")
+        if skipped:
+            results.append(f"Skipped {skipped} binary or oversized files (over 16 MiB).")
+        return "\n".join(results)
 
     def read_excerpt(self, path: str, match: str = "", start_line: int = 1, limit: int = 20) -> str:
         if (start_line < 1 or not 1 <= limit <= 60 or len(match) > self.max_line_chars
@@ -79,8 +140,11 @@ class Reader:
         from mcp.server.mcpserver import MCPServer
 
         server = MCPServer(name="agentoon-reader")
-        server.tool(name="read_excerpt", description="Read a UTF-8 file by line or literal match. Long lines are clipped.")(
+        server.tool(name="read_excerpt", structured_output=False, description="Read a UTF-8 file by line or literal match. Long lines are clipped.")(
             self.excerpt_tool)
+        server.tool(name="find_code", structured_output=False, description="List package files by glob or find the first literal match per file. "
+                    "Returns paths and one-based lines. Use offset to page, read_excerpt for all hits in a file.")(
+            self.find_code)
         self.work.register(server, interactive, completion)
         server.run(transport="stdio")
 

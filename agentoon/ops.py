@@ -10,6 +10,7 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
+from agentoon.instructions import Instructions
 from agentoon.ops_files import Files
 from agentoon.ops_jobs import Jobs
 from agentoon.ops_resources import Resources
@@ -29,7 +30,7 @@ class Operations:
 
     @classmethod
     def guidance(cls, sources: list[Path] | None = None) -> str:
-        paths = [Path(__file__).with_name("prompts") / "operations.md", cls.config_directory() / "ops/knowledge.md"]
+        paths = [cls.config_directory() / "ops/knowledge.md"]
         selected = [path for path in paths if path.is_file()]
         if sources is not None:
             sources.extend(selected)
@@ -137,6 +138,11 @@ class Operations:
         return tools
 
     def execute(self, operation: str | None, interactive: bool = False, completion: str | None = None) -> None:
+        if self.work.kind == "reader" and interactive and not operation:
+            from agentoon.reader import Reader
+
+            Reader(self.work.project, self.work.project.task_name(self.work.folder)).serve(interactive, completion)
+            return
         tools = self.tools()
         if operation:
             if operation not in tools:
@@ -153,8 +159,12 @@ class Operations:
             return
         from mcp.server.mcpserver import MCPServer
 
-        server = MCPServer(name="agentoon-ops")
-        for name, (function, description) in tools.items():
-            server.tool(name=name, description=description)(function)
+        roles = None
+        if self.work.kind in {"task", "domain"} and not (interactive and not completion and os.getenv("AGENTOON_DESKTOP_PORT")):
+            roles = Instructions.read("specialists", root=self.work.project.root)
+        server = MCPServer(name="agentoon-ops", instructions=roles)
+        if self.work.kind == "ops" or not interactive:
+            for name, (function, description) in tools.items():
+                server.tool(name=name, description=description)(function)
         self.work.register(server, interactive, completion)
         server.run(transport="stdio")

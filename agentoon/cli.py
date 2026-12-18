@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -11,7 +12,7 @@ from agentoon.deck import Deck
 from agentoon.digestion import Digester
 from agentoon.responses import Plan
 from agentoon.runner import Runner
-from agentoon.workspace import GOAL, Workspace
+from agentoon.workspace import GOAL, REQUESTS, Workspace
 
 
 class CommandLine:
@@ -28,16 +29,19 @@ class CommandLine:
         parser = argparse.ArgumentParser(prog="agentoon", parents=[trace])
         parser.add_argument("--root", type=Path, default=Path.cwd(), help="Target project root")
         commands = parser.add_subparsers(dest="action", required=True)
-        commands.add_parser("init", help="Create root configuration, memory and tasks directory")
+        commands.add_parser("init", help="Create project configuration and memory")
         register = commands.add_parser("termdeck", help="Initialize if needed and register this project in TermDeck")
         register.add_argument("--port", type=int)
+        desktop = commands.add_parser("desktop", help="Serve the Agentoon desktop on loopback in the foreground")
+        desktop.add_argument("--port", type=int, default=8550)
+        desktop.add_argument("--root", type=Path, default=argparse.SUPPRESS, help="Target project root")
         deck = commands.add_parser("deck", parents=[trace], help="Run a grouped task from a TermDeck terminal")
         deck.add_argument("name")
         CommandLine.add_routing(deck, required=True)
         deck.add_argument("--write", action="store_true", help="Enable implementation by coding workers")
         deck.add_argument("--permission", choices=("edits", "full-access"), default="edits",
                           help="Coding worker permissions. Coordinators and domains stay read-only.")
-        delegate = commands.add_parser("delegate", parents=[trace], help="Dispatch an approved plan from an interactive TermDeck task")
+        delegate = commands.add_parser("delegate", parents=[trace], help="Dispatch a children plan from an interactive TermDeck task")
         delegate.add_argument("name")
         delegate.add_argument("--list", action="store_true", help="List available models, efforts, domains and conversations")
         delegate.add_argument("--write", action="store_true", help="Enable implementation by coding workers")
@@ -47,7 +51,7 @@ class CommandLine:
         digest.add_argument("--due", action="store_true", help="Apply idle, daily and maximum interval triggers")
         commands.add_parser("watch", parents=[trace], help="Check scheduled digestion every minute in the foreground")
         commands.add_parser("map", help="Refresh and print the project overview without digestion")
-        tasks = commands.add_parser("tasks", help="List unarchived tasks and worker activity as JSON")
+        tasks = commands.add_parser("requests", aliases=["tasks"], help="List open and completed requests as JSON")
         tasks.add_argument("--owner", help="Only this domain's tasks, or . for project tasks")
         archive = commands.add_parser("archive", allow_abbrev=False, help="Review and archive one approved done tree")
         archive.add_argument("name")
@@ -62,22 +66,25 @@ class CommandLine:
         ops.add_argument("--write", action="store_true", help="Allow jobs, reservations, files and configured hosts")
         ops.add_argument("operation", nargs="?")
         commands.add_parser("memory-stats", help="Show per-scope memory sizes, limits and history")
-        commands.add_parser("prompts", help="Show the editable Agentoon prompt directory")
+        prompts = commands.add_parser("prompts", help="Show instructions or compare installed provider prompts")
+        check = prompts.add_subparsers(dest="prompt_action").add_parser("check", help="Compare local CLI prompts")
+        check.add_argument("provider", nargs="?", choices=["codex", "claude"])
+        check.add_argument("--accept", action="store_true", help="Save the captured version as the project baseline")
         board = commands.add_parser("board", help="Open the local project task board")
         board.add_argument("--port", type=int, default=8540)
         board.add_argument("--termdeck-port", type=int)
         levels = commands.add_parser("levels", help="Show allowed agents and source metrics")
         levels.add_argument("folder")
-        for action in ("package", "task"):
+        for action in ("package", "task", "request"):
             create = commands.add_parser(action, help=f"Initialize a {action} scope")
             create.add_argument("name")
             if action == "package":
                 create.add_argument("--agent", dest="agents", action="append", help="Allowed provider:ID, repeat for multiple agents")
-            if action == "task":
+            if action in {"task", "request"}:
                 CommandLine.add_routing(create)
                 create.add_argument("--description", help="Action and subject for tabs and map (one line, up to "
                                                           "120 characters; required for nested tasks)")
-                create.add_argument("--requirements", default="", help="Separate Markdown requirements for task.yaml")
+                create.add_argument("--requirements", default="", help="Additional Markdown requirements")
                 create.add_argument("--kind", choices=("task", "domain", "code", "ops", "reader"))
                 create.add_argument("goal", help="Goal text, or - to read from stdin")
                 create.add_argument("--package", dest="packages", action="append")
@@ -85,7 +92,7 @@ class CommandLine:
             command = commands.add_parser(action, parents=[trace], help=f"{action.capitalize()} a task")
             command.add_argument("name")
             if action == "show":
-                command.add_argument("--original", action="store_true", help="Preview with prompt filters disabled")
+                command.add_argument("--original", action="store_true", help="Preview the native worker prompt before Agentoon additions")
             if action == "follow-up":
                 command.add_argument("goal", help="Ask the named domain again, or - to read from stdin")
             command.add_argument("--write", action="store_true", help="Allow requested source edits")
@@ -126,10 +133,8 @@ class CommandLine:
         if context.kind != "task":
             raise ValueError("Start delegation from a coordinator task")
         if options.list:
-            from agentoon.project_map import ProjectMap
-
             directory = runner.project.directory(task)
-            directory.update(overview=ProjectMap(runner.project).overview(current=task), routing=runner.routing())
+            directory.update(overview=runner.project.domain_outline(directory["domains"]), routing=runner.routing())
             print(json.dumps(directory, ensure_ascii=False))
             return
         data = json.load(sys.stdin)
@@ -137,19 +142,42 @@ class CommandLine:
         with runner.report_activity(task):
             plan = runner.validate_response(task, context, data, first=False, final=False, delegate=True)
             if not isinstance(plan, Plan) or plan.memory:
-                raise ValueError("Provide only an approved children plan on stdin")
+                raise ValueError("Provide only a children plan on stdin")
             await deck.connect()
-            project.save(task / ".coordinator.json", json.dumps({"session_id": deck.session}))
+            if not os.environ.get("AGENTOON_DESKTOP_PORT"):
+                project.save(task / ".coordinator.json", json.dumps({"session_id": deck.session}))
             project.mark(top, "active")
             answers = await runner.dispatch(task, plan, CommandLine.delegation_turn(project, task, plan))
             project.save(task / ".progress", "Reviewing child results")
             print(json.dumps(answers, ensure_ascii=False))
 
     @staticmethod
+    async def resume_delegated(project: Workspace, task: Path, options: argparse.Namespace) -> None:
+        saved = json.loads(project.read(task / ".delegate.json"))
+        if options.write != saved["write"]:
+            raise ValueError("Resume with the original write flag")
+        if options.debug:
+            raise ValueError("Delegated workers resume without --debug")
+        state = Runner(project).delegated_pending_state(task)
+        receipt = json.loads(project.read(state / ".termdeck.json"))
+        port = receipt.get("completion", {}).get("termdeck_port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError("Missing or invalid TermDeck port in worker receipt")
+        deck = Deck(project.root, port, full_access=saved["full_access"])
+        runner = Runner(project, write=saved["write"], deck=deck)
+        print((await runner.reattach_delegated(task)).answer)
+
+    @staticmethod
     def execute(options: argparse.Namespace) -> None:
         if options.action == "prompts":
             from agentoon.instructions import Instructions
 
+            if options.prompt_action == "check":
+                from agentoon.prompt_parity import PromptParity
+
+                if not asyncio.run(PromptParity.check(options.root.resolve(strict=True), options.provider, options.accept)):
+                    raise SystemExit(1)
+                return
             print(Instructions.directory)
             return
         if options.action == "init":
@@ -159,6 +187,11 @@ class CommandLine:
             if not (options.root / CONFIG).exists():
                 Workspace.initialize(options.root)
             print(asyncio.run(Deck(options.root, options.port).register()))
+            return
+        if options.action == "desktop":
+            from agentoon.desktop.core import Desktop
+
+            Desktop.serve(options.root, options.port)
             return
         project = Workspace(options.root, verbose=getattr(options, "verbose", False))
         if options.action == "memory-stats":
@@ -174,11 +207,11 @@ class CommandLine:
 
             Operations(project, options.task, options.write).execute(options.operation, options.interactive, options.completion)
             return
-        if options.action in {"map", "tasks"}:
+        if options.action in {"map", "tasks", "requests"}:
             from agentoon.project_map import ProjectMap
 
             overview = ProjectMap(project)
-            if options.action == "tasks":
+            if options.action in {"tasks", "requests"}:
                 print(json.dumps(overview.tasks(options.owner), ensure_ascii=False))
             else:
                 print(overview.refresh())
@@ -205,6 +238,9 @@ class CommandLine:
                     project.config.named_model(agent)
             project.create_scope(project.package(options.name), scope)
             return
+        if options.action == "request":
+            options.name = str(Path(options.name).parent / REQUESTS / Path(options.name).name)
+            options.action = "task"
         task = project.task(options.name)
         if options.action in {"archive", "finish"}:
             from agentoon.archive import TaskArchive
@@ -230,22 +266,32 @@ class CommandLine:
                           packages=options.packages, description=options.description)
             project.create_scope(task, scope, goal, requirements=options.requirements)
             return
+        if options.action == "resume" and not (task / ".run.json").exists() and (task / ".delegate.json").is_file():
+            asyncio.run(CommandLine.resume_delegated(project, task, options))
+            return
         if options.action == "run":
             from agentoon.board import Board
 
             Board.prepare_launch(project, task)
         runner = Runner(project, options.write, options.debug)
         if options.action == "show":
+            if project.is_request(task) and not options.original and not project.verbose:
+                from agentoon.coordinator import Coordinator
+
+                context = project.context(task)
+                provider = context.route
+                preview = Coordinator.relay(project, task, provider.provider if provider else "codex")
+                print(preview.role_instructions, preview.context_prefix, context.goal, sep="\n\n")
+                return
             if options.original:
-                project.config.prompt.exclude = []
                 project.verbose = True
             context = project.context(task)
             print(f"kind={context.kind} model={context.choice.model} "
                   f"effort={context.choice.effort} backend={project.config.backend}")
             if project.verbose:
-                asyncio.run(runner.preview(task, context))
+                asyncio.run(runner.preview(task, context, original=options.original))
             else:
-                print(runner.context_prefix(task, context), runner.prompt(context), sep="\n\n")
+                print(runner.role_instructions(task, context), runner.context_prefix(task, context), runner.prompt(context), sep="\n\n")
             return
         goal = None
         if options.action == "follow-up":

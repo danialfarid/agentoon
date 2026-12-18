@@ -44,13 +44,17 @@ class Digester:
             return "Ops only. Keep reusable host and resource lessons. Package paths and individual job limits stay local."
         path = json.dumps(relative.as_posix(), ensure_ascii=False)
         folder = self.project.root / relative
-        if self.project.task_base(folder) and any((folder / name).is_file() for name in (GOAL, DESCRIPTION, TICKET)):
+        if self.project.task_base(folder) and any((folder / name).is_file() for name in (GOAL, DESCRIPTION, self.project.ticket_file(folder).name)):
             return f"Task {path}: promote only what remains useful for this task alone."
         return f"Folder {path}: promote only guidance for this folder and its subtree."
 
     def scopes(self) -> Iterator[Path]:
-        if (self.state / "ops" / MEMORY).is_file():
+        if self.project.memory_path(self.state / "ops", MEMORY).is_file():
             yield self.project.checked(Path(".agentoon/ops"))
+        for sibling in self.project.config.tools.sibling_sources:
+            folder = self.project.checked(Path(".agentoon/sources") / sibling)
+            if self.project.memory_path(folder, MEMORY).is_file():
+                yield folder
         for directory, files in self.project.folders():
             if LEGACY_NAMES[MEMORY] in files or (
                 MEMORY in files and (CONFIG in files or KNOWLEDGE in files or LEGACY_NAMES[KNOWLEDGE] in files
@@ -99,9 +103,10 @@ class Digester:
                 return False
         if captured.operation == "compact" and captured.consumed_offset == captured.offset:
             return True
-        prompt = Instructions.read("compact") + "\n" + json.dumps({MEMORY: short}, ensure_ascii=False)
+        prompt = json.dumps({MEMORY: short}, ensure_ascii=False)
         raw = await Providers.direct(self.project.root, self.project.config.select(self.settings), prompt,
-                                     False, verbose=self.project.verbose, settings=self.project.config.prompt)
+                                     False, verbose=self.project.verbose, settings=self.project.config.prompt,
+                                     role_instructions=Instructions.read("compact", root=self.project.root))
         result = Compact.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
         if not result.remaining or len(result.remaining) >= len(short):
             raise ValueError("Compaction must produce a shorter, non-empty summary")
@@ -143,11 +148,10 @@ class Digester:
         knowledge = captured.knowledge.decode("utf-8").strip() if captured.knowledge is not None else ""
         relative = folder.relative_to(self.project.root)
         files = json.dumps({KNOWLEDGE: knowledge, MEMORY: short}, ensure_ascii=False)
-        prompt = (f"Digest one isolated scope. {self.scope_instruction(relative)}\n"
-                  f"{Instructions.read('digest')}\n\n{files}")
+        prompt = f"{self.scope_instruction(relative)}\n\n{files}"
         route = self.project.config.select(self.settings)
         raw = await Providers.direct(self.project.root, route, prompt, False, verbose=self.project.verbose,
-                                     settings=self.project.config.prompt)
+                                     settings=self.project.config.prompt, role_instructions=Instructions.read("digest", root=self.project.root))
         digest = Digest.model_validate_json(raw.removeprefix("```json").removesuffix("```").strip())
         if knowledge.strip() and not digest.knowledge:
             raise ValueError("Refusing to erase all existing knowledge")
@@ -170,9 +174,13 @@ class Digester:
         self.project.checked(Path(".agentoon")).mkdir(exist_ok=True)
         daily = self.daily_due(time.time())
         complete = True
+        from agentoon.compaction import Compaction
+
+        maintenance = Compaction(self.project)
         for scope in [folder] if folder else self.scopes():
-            if not await self.process(scope, scheduled=due_only and not daily):
-                complete = False
+            with maintenance.claim(scope) as lock:
+                if lock is None or not await self.process(scope, scheduled=due_only and not daily):
+                    complete = False
         if not complete:
             raise MemoryChanged("Retry digestion with the updated notes")
         if folder is None and daily:

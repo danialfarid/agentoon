@@ -2,32 +2,46 @@ import re
 from typing import Any
 
 from agentoon.config import Prompt, Provider
+from agentoon.permission_prompt import PermissionPrompt
 
 
 class PromptFilter:
-    git_start = ("<system-reminder>\nAs you answer the user's questions, you can use the following context:\n"
-                 "# gitStatus\nThis is the git status at the start of the conversation.")
-    git_end = ("Claude Code attached this context automatically; it isn't part of the user's message. "
-               "It describes the user's own account and workspace, so they don't need it reported back.\n"
-               "</system-reminder>")
-    catalog = re.compile(
-        r"(?m)^# Environment\n - The most recent Claude models are [^\n]+\n"
-        r" - Claude Code is available as a CLI [^\n]+\n - Fast mode for Claude Code [^\n]+\n+"
-    )
-
-    def __init__(self, settings: Prompt | None, *, tool_free: bool = False) -> None:
+    def __init__(self, settings: Prompt | None, *, tool_free: bool = False, permission: str | None = None) -> None:
+        self.permission = permission
         self.exclude = set(settings.exclude if settings else ())
         self.skip_tools = tool_free and "coordinator_tools" in self.exclude
         self.removed: set[str] = set()
 
     def apply(self, provider: Provider, data: dict[str, Any]) -> list[str]:
         self.removed.clear()
-        if self.exclude:
-            if provider == "codex":
-                self.codex(data)
-            else:
-                self.claude(data)
+        if provider == "codex":
+            self.codex(data)
+        elif self.exclude:
+            self.claude(data)
         return sorted(self.removed)
+
+    @staticmethod
+    def add_instructions(provider: Provider, data: dict[str, Any], instructions: str) -> None:
+        if provider == "claude":
+            system = data.get("system") or []
+            if isinstance(system, str):
+                system = [{"type": "text", "text": system}]
+            block = {"type": "text", "text": instructions}
+            if block not in system:
+                system.append(block)
+            data["system"] = system
+            return
+
+        items = data["input"]
+        if isinstance(items, str):
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": items}]}]
+            data["input"] = items
+        index = 0
+        while index < len(items) and items[index].get("role") in {"system", "developer"}:
+            index += 1
+        message = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}
+        if not index or items[index - 1] != message:
+            items.insert(index, message)
 
     @staticmethod
     def prepend_context(provider: Provider, data: dict[str, Any], context: str) -> None:
@@ -95,44 +109,52 @@ class PromptFilter:
                         and text.rstrip().endswith("</tools>")):
                     blocks.remove(block)
                     self.removed.add("coordinator_tools")
-                if ("skills" in self.exclude and text.startswith("<skills_instructions>\n## Skills\n")
+                if ("skills" in self.exclude and text.startswith("<skills_instructions>")
                         and text.rstrip().endswith("</skills_instructions>")):
                     blocks.remove(block)
                     self.removed.add("skills")
-                if ("delegation" in self.exclude and text.startswith("<multi_agent_role>You are `/root`")
+                if ("delegation" in self.exclude and text.startswith("<multi_agent_role>")
                         and text.rstrip().endswith("</multi_agent_role>")):
                     blocks.remove(block)
                     self.removed.add("delegation")
-                if "command_history" in self.exclude and text.startswith("<permissions instructions>"):
-                    start, marker, tail = text.partition("\n## Approved command prefixes\n")
-                    if (marker and tail.startswith("The following prefix rules have already been approved:")
-                            and tail.rstrip().endswith("</permissions instructions>") and "\n#" not in tail):
-                        block["text"] = start.rstrip() + "\n</permissions instructions>"
-                        self.removed.add("command_history")
+                if text.startswith("<permissions instructions>") and text.rstrip().endswith("</permissions instructions>"):
+                    self.permissions(blocks, block, text)
             if not blocks:
                 items.remove(item)
 
+    def permissions(self, blocks: list[dict[str, Any]], block: dict[str, Any], text: str) -> None:
+        mode = re.search(r"`sandbox_mode` is `([a-z-]+)`", text)
+        if mode and self.permission and PermissionPrompt.aliases.get(mode[1], mode[1]) == self.permission:
+            facts = [line.strip() for line in text.splitlines() if line.strip().startswith(
+                ("The writable root", "Approval policy is currently"))]
+            if self.permission == "full-access":
+                facts = []
+            elif "Network access is restricted" in text:
+                facts.append("Network access is restricted.")
+            if facts:
+                block["text"] = "\n".join(facts)
+            else:
+                blocks.remove(block)
+            self.removed.add("permissions")
+        elif "command_history" in self.exclude:
+            start, marker, tail = text.partition("\n## Approved command prefixes\n")
+            if marker and tail.startswith("The following prefix rules have already been approved:") and "\n#" not in tail:
+                roots = [line for line in tail.splitlines() if line.strip().startswith("The writable root")]
+                block["text"] = "\n".join([start.rstrip(), *roots, "</permissions instructions>"])
+                self.removed.add("command_history")
+
     def claude(self, data: dict[str, Any]) -> None:
-        system = data.get("system")
-        if "model_catalog" in self.exclude and isinstance(system, list):
-            for block in system:
-                if block.get("type") == "text":
-                    text, count = self.catalog.subn("", block["text"])
-                    if count:
-                        block["text"] = text
-                        self.removed.add("model_catalog")
         messages = data.get("messages")
         if "git_status" not in self.exclude or not messages or messages[0].get("role") != "user":
             return
         blocks = messages[0].get("content")
-        if not isinstance(blocks, list) or len(blocks) < 2:
+        if not isinstance(blocks, list):
             return
         for index, block in enumerate(blocks[:-1]):
             text = block.get("text", "").strip()
             if block.get("type") != "text" or not text.startswith("<system-reminder>"):
                 break
-            if (text.startswith(self.git_start) and text.endswith(self.git_end)
-                    and "\n# " not in text[len(self.git_start):]):
+            if "\n# gitStatus\n" in text and text.endswith("</system-reminder>") and text.count("\n# ") == 1:
                 blocks.pop(index)
                 self.removed.add("git_status")
                 break

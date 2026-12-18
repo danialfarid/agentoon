@@ -11,6 +11,7 @@ from agentoon.config import DESCRIPTION_LIMIT, Schema, Text
 
 DESCRIPTION = "desc.md"
 TICKET = "task.yaml"
+COMPLETION_NOTE_LIMIT = 2000
 REQUIREMENTS = "<!-- agentoon:requirements -->"
 Title = Annotated[str, StringConstraints(max_length=DESCRIPTION_LIMIT, pattern=r"^[^\r\n]*\S[^\r\n]*$")]
 Status = Literal["backlog", "active", "blocked", "done"]
@@ -81,6 +82,8 @@ class TaskDescription(Schema):
     size: Size | None = None
     description: str | None = None
     requirements: str | None = None
+    completion_note: str | None = Field(default=None, max_length=COMPLETION_NOTE_LIMIT)
+    blocked_reason: str | None = Field(default=None, max_length=COMPLETION_NOTE_LIMIT)
 
     @classmethod
     def parse_yaml(cls, text: str, path: Path) -> "TaskDescription":
@@ -96,7 +99,7 @@ class TaskDescription(Schema):
 
     def render_yaml(self) -> str:
         fields = self.model_dump(exclude_none=True, by_alias=True)
-        for key in ("description", "requirements"):
+        for key in ("description", "requirements", "completion_note"):
             if key in fields:
                 fields[key] = Markdown(fields[key])
         return yaml.dump(fields, Dumper=TicketDumper, allow_unicode=True, sort_keys=False, width=120)

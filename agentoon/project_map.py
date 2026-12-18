@@ -128,9 +128,11 @@ class ProjectMap:
         rows: list[dict[str, object]] = []
         children: dict[Path, list[dict[str, object]]] = {}
         workers: dict[Path, list[dict[str, object]]] = {}
+        links: dict[Path, Path] = {}
+        by_folder: dict[Path, dict[str, object]] = {}
         for folder, files in self.workspace.folders():
             base = self.workspace.task_base(folder)
-            if not base or folder == base or (GOAL not in files and DESCRIPTION not in files and TICKET not in files) or (selected and selected != base.parent):
+            if not base or folder == base or (GOAL not in files and DESCRIPTION not in files and TICKET not in files) or (selected and selected != self.workspace.storage_owner(base)):
                 continue
             top = self.workspace.top_task(folder)
             description, _ = self.workspace.task_description(folder)
@@ -139,8 +141,8 @@ class ProjectMap:
             metadata = description.model_dump(exclude_none=True, exclude={"description", "requirements"}) if description else {}
             children[folder] = []
             row = {**metadata, "name": self.workspace.task_name(folder), "description": self.workspace.description(folder),
-                   "owner": str(base.parent.relative_to(root)), "kind": kind, "status": status,
-                   "file": str(folder.relative_to(root) / (TICKET if TICKET in files else DESCRIPTION if description else GOAL)),
+                   "owner": str(self.workspace.storage_owner(base).relative_to(root)), "kind": kind, "status": status,
+                   "file": str(folder.relative_to(root) / (self.workspace.ticket_file(folder).name if TICKET in files else DESCRIPTION if description else GOAL)),
                    "subtasks": children[folder]}
             if Question.filename in files and (question := Question.load(self.workspace, folder)):
                 row["question"] = question.model_dump(exclude={"answer"})
@@ -151,7 +153,10 @@ class ProjectMap:
                 row["progress"] = self.workspace.read(folder / Progress.filename)
             if folder == top:
                 agents: list[dict[str, object]] = []
-                rows.append({**row, "working_agents": agents})
+                row["working_agents"] = agents
+                by_folder[folder] = row
+                if requester := self.workspace.requester(folder):
+                    links[folder] = requester
                 if self.locked(top):
                     workers[top] = agents
             elif folder.parent in children:
@@ -165,6 +170,12 @@ class ProjectMap:
                 if session_id := self.pending_session(folder):
                     record["termdeck_session_id"] = session_id
                 workers[top].append(record)
+        for folder, row in by_folder.items():
+            parent = links.get(folder)
+            if parent in children:
+                children[parent].append(row)
+            else:
+                rows.append(row)
         return rows
 
     def render(self, cached: dict[str, str], current: Path | None = None) -> str:
@@ -185,7 +196,7 @@ class ProjectMap:
                 if current and status not in {"active", "blocked"}:
                     continue
                 if status == "backlog":
-                    backlog[base.parent] += 1
+                    backlog[self.workspace.storage_owner(base)] += 1
                 elif status != "done":
                     name = self.workspace.task_name(folder)
                     tasks.append(f"|{self.cell(name)}|{status}|{self.task_scope(folder)}|")

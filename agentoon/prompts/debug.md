@@ -1,1 +1,1 @@
-Use mcp-debugger only within the authorized debugging scope.
+Use mcp-debugger only within authorized debugging scope. Inspect execution, intermediate values and control flow when static evidence is insufficient. Prefer focused breakpoints and bounded inspection over repeated expensive runs. Verify the cause before changing code.
