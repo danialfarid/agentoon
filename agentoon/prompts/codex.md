@@ -1,0 +1,1 @@
+Use the available tools to check current evidence. Discover deferred tools by name. Follow the supplied tool instructions. For independent lookups, batch calls when possible. Report the result, checks and blockers concisely.

@@ -1,0 +1,92 @@
+[data-agentoon-desktop] :is(#header-add-terminal, #header-add-group, #header-import-session, #new-session-btn,
+                          #modal-backdrop, #update-notice, #settings-version-row, #remote-signin-notice,
+                          .remote-access-settings-row, .lan-access-settings-row, #initial-loading-login,
+                          #initial-loading-restart, #initial-loading-recovery-description) {
+  display: none !important;
+}
+
+#at-error:not([hidden]) {
+  padding: .6em .8em;
+  color: var(--red);
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font-size: var(--system-font-size);
+}
+
+#at-sidebar {
+  min-width: 0;
+}
+
+#project-header-row #at-insights {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+#project-header-row #at-insights button {
+  padding: 4px 6px;
+  font-size: var(--system-font-size);
+  background: none;
+  color: var(--dim);
+  border-color: transparent;
+}
+
+#project-header-row #at-insights button:is(:hover, :focus-visible, [aria-expanded=true]) {
+  color: var(--accent);
+  background: var(--active-bg);
+  border-color: var(--active-border);
+}
+
+#at-sidebar .at-ticket-metadata {
+  font-size: max(12px, calc(var(--at-text-size, 15px) * .9));
+}
+
+[data-agentoon-desktop] .at-session-notice:not([hidden]) {
+  margin: 2.4rem 1rem .25rem;
+  padding: .65em 1em;
+  border-inline-start: 2px solid var(--accent);
+  color: var(--text);
+  font-size: var(--at-text-size);
+  background: var(--panel);
+}
+
+[data-agentoon-desktop] .at-launch-picker {
+  gap: .5rem;
+  padding: 0 0 .5rem;
+  font-size: 14px;
+}
+
+[data-agentoon-desktop] .at-launch-picker :is(button,select),
+[data-agentoon-desktop] #at-questions-dialog button,
+[data-agentoon-desktop] .at-session-notice button {
+  cursor: pointer;
+  padding: .45em .85em;
+  border-radius: var(--at-radius);
+  border: 1px solid var(--border);
+  font: inherit;
+  min-height: 32px;
+}
+
+[data-agentoon-desktop] :is(.at-launch-picker, #at-questions-dialog, .at-session-notice) :is(select,button:not(.at-primary,[type=submit])) {
+  background: var(--panel2);
+  color: var(--text);
+}
+
+[data-agentoon-desktop] :is(.at-launch-picker, #at-questions-dialog) :is(button,select):enabled:hover {
+  border-color: var(--accent);
+}
+
+[data-agentoon-desktop] #at-questions-dialog {
+  margin: auto;
+  padding: 1.4rem;
+  font: var(--at-text-size,15px)/1.5 system-ui,sans-serif;
+  box-shadow: 0 12px 48px #0006;
+}
+
+#at-questions-dialog .at-question-prompt { font-weight: 600; font-size: 1.12em; margin-block: .8em; }
+#at-questions-dialog .at-question-context { margin-top: .8em; }
+#at-questions-dialog fieldset { padding: .2em .85em .4em; border-radius: var(--at-radius); margin-top: 1em; }
+#at-questions-dialog fieldset input { accent-color: var(--accent); }
+#at-questions-dialog button:disabled { cursor: default; opacity: .45; }
+#at-questions-dialog .at-question-actions { gap: .5em; }

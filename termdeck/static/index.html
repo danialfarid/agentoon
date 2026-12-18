@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TermDeck</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/static/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="/static/termdeck-192.png">
+<link rel="stylesheet" href="/static/vendor/xterm.css">
+<link rel="stylesheet" href="/static/vendor/codicons/codicon.css">
+<link rel="stylesheet" href="/static/style.css?v=20261128-debug-values">
+<link rel="stylesheet" href="/filebrowser/static/file_browser_shared.css">
+<link rel="stylesheet" href="/static/at_core.css">
+<link rel="stylesheet" href="/static/at_sidebar.css">
+<link rel="stylesheet" href="/static/at_tickets.css">
+<link rel="stylesheet" href="/static/at_sessions.css">
+<link rel="stylesheet" href="/static/at_usage.css">
+<link rel="stylesheet" href="/static/at_settings.css">
+<link rel="stylesheet" href="/static/at_questions.css">
+<script>
+// An installed app always launches at the manifest's start_url, which is the all-projects page, so
+// closing and reopening it lost the project you were in. Send a cold launch back to the address the
+// deck last recorded (app.js, LAST_ADDRESS_KEY). Here in the head rather than in the app so the
+// all-projects view is never built or fetched on the way past.
+//
+// Only a launch. Walking to all-projects inside the app leaves a same-origin referrer, a reload
+// reports itself as one, and either would otherwise be dragged back to the last project.
+(function () {
+  try {
+    var standalone = window.navigator.standalone === true ||
+      ["standalone", "fullscreen", "minimal-ui"].some(function (mode) {
+        return window.matchMedia("(display-mode: " + mode + ")").matches;
+      });
+    var launchMarker = new URLSearchParams(location.search).get("termdeck_launch") === "1";
+    if (!standalone || location.pathname !== "/" || location.hash || (!launchMarker && location.search)) return;
+    if (!launchMarker && document.referrer && new URL(document.referrer).origin === location.origin) return;
+    var last = localStorage.getItem("termdeck.last-address.v1");
+    if (!last || last === "/" || last.charAt(0) !== "/" || last.charAt(1) === "/") return;
+    location.replace(last);
+  } catch (error) {
+    // a browser that will not answer any of this simply opens where it landed
+  }
+})();
+</script>
+</head>
+<body>
+<div id="remote-signin-notice" class="hidden" role="alert">
+  <span class="codicon codicon-warning"></span>
+  <span id="remote-signin-notice-text">TermDeck Remote is signed out, so your phone cannot reach this computer.</span>
+  <button id="remote-signin-notice-action" type="button"><span class="codicon codicon-sign-in"></span> Sign in again</button>
+  <button id="remote-signin-notice-close" type="button" title="Hide until the page reloads" aria-label="Hide remote sign-in notice"><span class="codicon codicon-close"></span></button>
+</div>
+<div id="update-notice" class="hidden" role="status">
+  <span class="codicon codicon-cloud-download"></span>
+  <a id="update-notice-link" target="_blank" rel="noopener"></a>
+  <button id="update-notice-close" title="Dismiss this version" aria-label="Dismiss update notification"><span class="codicon codicon-close"></span></button>
+  <section id="update-install-panel" class="hidden" aria-label="Install TermDeck update">
+    <div id="update-install-method"></div>
+    <div id="update-install-safety">Running agents stay alive; only the TermDeck server briefly restarts.</div>
+    <pre id="update-install-command"></pre>
+    <button id="update-install-run" type="button">Run update</button>
+    <span id="update-install-state" role="status"></span>
+    <pre id="update-install-output" tabindex="0" aria-label="Update output"></pre>
+  </section>
+</div>
+<div id="sidebar">
+  <div id="sidebar-header">
+    <div id="project-worktree-header">
+      <div id="project-header-row">
+        <div id="project-select-field" class="header-picker-field">
+          <button id="project-select" type="button" role="combobox" aria-expanded="false" aria-controls="project-select-list" title="Switch project">
+            <span id="project-select-label" class="header-picker-label">Loading…</span><span class="codicon codicon-chevron-down"></span>
+          </button>
+          <div id="project-select-menu" class="header-picker-menu hidden">
+            <div class="header-picker-search"><span class="codicon codicon-search"></span><input id="project-select-input" autocomplete="off" spellcheck="false" placeholder="Find project"></div>
+            <div id="project-select-list" class="header-picker-list" role="listbox" aria-label="Projects"></div>
+            <div id="project-select-summary" class="header-picker-summary hidden"></div>
+            <div id="project-select-colors" class="header-picker-colors hidden"></div>
+          </div>
+        </div>
+        <button id="project-terminal-search-btn" title="Search terminal names and output" aria-label="Search terminal names and output" aria-pressed="false"><span class="codicon codicon-search"></span></button>
+        <button id="project-add-btn" title="Create or open a project, worktree, group, or terminal" aria-label="Create or open a project, worktree, group, or terminal"><span class="codicon codicon-add"></span></button>
+      </div>
+      <div id="worktree-header-row" class="hidden">
+        <div id="worktree-select-field" class="header-picker-field">
+          <button id="worktree-select" type="button" role="combobox" aria-expanded="false" aria-controls="worktree-select-list" title="Switch worktree">
+            <span id="worktree-select-label" class="header-picker-label"></span><span class="codicon codicon-chevron-down"></span>
+          </button>
+          <div id="worktree-select-menu" class="header-picker-menu hidden">
+            <div class="header-picker-search"><span class="codicon codicon-search"></span><input id="worktree-select-input" autocomplete="off" spellcheck="false" placeholder="Find worktree"></div>
+            <div id="worktree-select-list" class="header-picker-list" role="listbox" aria-label="Worktrees"></div>
+            <div id="worktree-select-summary" class="header-picker-summary hidden"></div>
+            <div id="worktree-select-colors" class="header-picker-colors hidden"></div>
+          </div>
+        </div>
+        <div id="file-header-controls" class="hidden">
+          <button id="mtime-toggle" title="Show last-modified times"><span class="codicon codicon-calendar"></span></button>
+          <button id="tree-sort-toggle" title="Sort files alphabetically"><span class="codicon codicon-sort-precedence"></span></button>
+          <button id="root-file-history-toggle" title="Browse local history for all files in this root, including deleted files" aria-label="Root file history"><span class="codicon codicon-history"></span></button>
+          <button id="hide-excluded-toggle" title="Hide excluded folders"><span class="codicon codicon-filter"></span></button>
+        </div>
+        <button id="attention-bell-btn" class="hidden" title="No terminal needs attention" aria-label="No terminal needs attention"><span class="codicon codicon-bell"></span><span id="attention-bell-count" class="attention-bell-count"></span></button>
+      </div>
+    </div>
+    <div id="header-add-menu" class="hidden" role="menu" aria-label="Create or open">
+      <button id="header-add-project" role="menuitem"><span class="codicon codicon-new-folder"></span><span class="header-add-label">New project</span><span class="header-add-shortcut"></span></button>
+      <button id="header-add-worktree" role="menuitem"><span class="codicon codicon-git-branch"></span><span class="header-add-label">New worktree</span><span class="header-add-shortcut"></span></button>
+      <button id="header-add-terminal" role="menuitem"><span class="codicon codicon-terminal"></span><span class="header-add-label">New terminal</span><span class="header-add-shortcut"></span></button>
+      <button id="header-add-group" role="menuitem"><span class="codicon codicon-folder-library"></span><span class="header-add-label">New terminal group</span><span class="header-add-shortcut"></span></button>
+      <button id="header-import-session" role="menuitem"><span class="codicon codicon-cloud-upload"></span><span class="header-add-label">Import sessions…</span><span class="header-add-shortcut"></span></button>
+      <button id="header-export-project" role="menuitem"><span class="codicon codicon-archive"></span><span class="header-add-label">Export all sessions…</span><span class="header-add-shortcut"></span></button>
+    </div>
+    <input id="session-import-input" class="hidden" type="file" accept=".termdeck-session,.termdeck-project,.zip,application/zip">
+    <span class="panel-actions">
+      <button id="mobile-sidebar-pin" title="Keep sidebar open after selection" aria-label="Keep sidebar open after selection" aria-pressed="false"><span class="codicon codicon-pin"></span></button>
+      <button id="mobile-sidebar-collapse" title="Collapse sidebar" aria-label="Collapse sidebar"><span class="codicon codicon-layout-sidebar-left-off"></span></button>
+      <button id="vscode-refresh-btn" class="vscode-only" title="Refresh TermDeck" aria-label="Refresh TermDeck"><span class="codicon codicon-refresh"></span></button>
+    </span>
+  </div>
+  <div id="mobile-sidebar-selection-bar" role="status" aria-live="polite">
+    <span id="mobile-sidebar-selection-count"></span>
+    <span id="mobile-sidebar-selection-hint">tap to add</span>
+    <button id="mobile-sidebar-selection-done" type="button">Done</button>
+  </div>
+  <div id="session-list" class="side-view"></div>
+  <div id="side-split" class="hidden"></div>
+  <div id="files-section" class="side-view hidden">
+    <div id="files-section-header">
+      <div id="git-branch-controls" class="hidden">
+        <button id="git-new-branch" title="Create branch" aria-label="Create branch"><span class="codicon codicon-add"></span></button>
+        <select id="git-header-branch-select" title="Switch branch" aria-label="Switch branch"></select>
+      </div>
+      <button id="git-refresh" class="hidden" title="Refresh Git status"><span class="codicon codicon-refresh"></span></button>
+    </div>
+    <div id="files-explorer-panel">
+      <div id="name-search-bar">
+        <span id="search-name-field">
+          <input id="search-name" placeholder="find file by name (fuzzy)" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <button id="search-name-clear" type="button" title="Clear search (Esc)" aria-label="Clear file name search"><span class="codicon codicon-close"></span></button>
+        </span>
+        <input id="search-glob" type="hidden">
+        <button id="file-type-filter-button" title="Exclude file types" aria-label="Exclude file types" aria-expanded="false"><span class="codicon codicon-symbol-enum"></span></button>
+        <button id="name-case-toggle" title="Match filename case">Aa</button>
+        <button id="name-search-history-btn" title="Recent searches" aria-label="Recent searches" aria-expanded="false"><span class="codicon codicon-history"></span></button>
+      </div>
+      <div id="search-scroll-region">
+        <div id="search-controls">
+          <div id="search-bar">
+            <input id="search-query" placeholder="search in files" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button id="search-case-toggle" title="Match case">Aa</button>
+            <button id="search-history-btn" title="Recent searches" aria-label="Recent searches" aria-expanded="false"><span class="codicon codicon-history"></span></button>
+          </div>
+          <div id="search-filters" class="search-options-row">
+            <input id="search-file-glob" placeholder="file name match (glob: abc*cdf)" title="Only search matching file paths; supports glob patterns such as abc*cdf" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <button id="search-file-type-filter-button" title="Search file filters" aria-label="Search file filters" aria-expanded="false"><span class="codicon codicon-symbol-enum"></span></button>
+            <button id="search-word-toggle" title="Whole word">ab|</button>
+            <button id="search-regex-toggle" title="Regular expression">.*</button>
+            <button id="replace-toggle" title="Replace"><span class="codicon codicon-replace-all"></span></button>
+          </div>
+          <div id="replace-bar" class="hidden">
+            <input id="replace-with" placeholder="replace with&hellip;" spellcheck="false">
+            <button id="replace-all-btn" title="Preview replacements">Preview</button>
+          </div>
+          <div id="replace-preview" class="hidden"></div>
+        </div>
+        <div id="search-results" class="hidden"></div>
+      </div>
+      <div id="files-tree" tabindex="0" aria-label="Project file tree"></div>
+      <div id="name-results" class="hidden"></div>
+      <div id="git-results" class="hidden"></div>
+    </div>
+    <div id="file-history-sidebar" class="hidden" aria-label="File history timeline">
+      <div id="file-history-head">
+        <div id="file-history-title">History</div>
+        <div id="file-history-path"></div>
+        <button id="file-history-close" title="Close history sidebar" aria-label="Close history sidebar"><span class="codicon codicon-close"></span></button>
+      </div>
+      <div id="file-history-filters" role="group" aria-label="History source filter">
+        <button id="file-history-filter-all" data-mode="all" title="Show local and Git history" aria-pressed="true">All</button>
+        <button id="file-history-filter-local" data-mode="local" title="Show local history" aria-pressed="false">Local</button>
+        <button id="file-history-filter-git" data-mode="git" title="Show Git history" aria-pressed="false">Git</button>
+      </div>
+      <div id="file-history-sidebar-title">Timeline</div>
+      <div id="file-history-list"></div>
+    </div>
+    <div id="search-history-menu" class="hidden" role="menu" aria-label="Recent searches">
+      <div id="search-history-head">Recent searches</div>
+      <div id="search-history-items"></div>
+    </div>
+    <div id="file-type-filter-menu" class="hidden" role="dialog" aria-label="File type filters"></div>
+  </div>
+  <div id="sidebar-footer">
+    <div id="sidebar-mode-tabs" role="tablist" aria-label="Sidebar views">
+      <button id="view-terminals" class="sidebar-mode-tab" role="tab" aria-selected="true" title="Terminals · click to close this section; middle-click opens this terminal in a new browser tab" aria-label="Terminals"><span class="codicon codicon-terminal"></span></button>
+      <button id="view-project" class="sidebar-mode-tab" role="tab" aria-selected="false" title="Files · middle/right-click opens file mode in a new tab" aria-label="Files"><span class="codicon codicon-files"></span></button>
+      <button id="view-search" class="sidebar-mode-tab" role="tab" aria-selected="false" title="Search &amp; replace · middle/right-click opens file mode in a new tab" aria-label="Search and replace"><span class="codicon codicon-search"></span></button>
+      <button id="view-git" class="sidebar-mode-tab" role="tab" aria-selected="false" title="Git · middle/right-click opens file mode in a new tab" aria-label="Git"><span class="codicon codicon-git-branch"></span></button>
+    </div>
+    <span class="footer-spacer"></span>
+    <button id="keys-btn" title="Keyboard shortcuts"><span class="codicon codicon-keyboard"></span></button>
+    <button id="settings-gear" title="Settings"><span class="codicon codicon-settings-gear"></span></button>
+  </div>
+</div>
+<button id="mobile-sidebar-toggle" title="Show sidebar" aria-label="Show sidebar">
+  <span class="codicon codicon-layout-sidebar-left mobile-sidebar-drawer-icon" aria-hidden="true"></span>
+  <span id="mobile-sidebar-agent-icon" aria-hidden="true"></span>
+  <span id="mobile-sidebar-title"></span>
+  <span id="mobile-sidebar-model" class="hidden"></span>
+</button>
+<div id="mobile-history-controls" aria-label="Mobile transcript controls">
+  <button id="mobile-display-smaller" title="Make mobile text and controls smaller" aria-label="Make mobile text and controls smaller">−</button>
+  <button id="mobile-display-larger" title="Make mobile text and controls larger" aria-label="Make mobile text and controls larger">+</button>
+  <button id="mobile-history-filter-toggle" title="Filter transcript" aria-label="Filter transcript" aria-expanded="false"><span class="codicon codicon-filter"></span></button>
+  <button id="mobile-notebook-toggle" title="Quick notebook" aria-label="Quick notebook"><span class="note-taking-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M10 15q-.425 0-.712-.288T9 14v-2.425q0-.4.15-.763t.425-.637l8.6-8.6q.3-.3.675-.45t.75-.15q.4 0 .763.15t.662.45L22.425 3q.275.3.425.663T23 4.4t-.137.738t-.438.662l-8.6 8.6q-.275.275-.637.438t-.763.162zm9.6-9.2l1.425-1.4l-1.4-1.4L18.2 4.4zM5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h6.5q.35 0 .575.175t.35.45t.087.55t-.287.525l-4.65 4.65q-.275.275-.425.638T7 10.75V15q0 .825.588 1.412T9 17h4.225q.4 0 .763-.15t.637-.425L19.3 11.75q.25-.25.525-.288t.55.088t.45.35t.175.575V19q0 .825-.587 1.413T19 21z"/></svg></span></button>
+</div>
+<div id="mobile-connection-warning" class="hidden" role="status" aria-live="polite"><span id="mobile-connection-message">Reconnecting&hellip;</span></div>
+<div id="keys-backdrop" class="hidden">
+  <div id="keys-modal">
+    <div class="modal-title">Keyboard shortcuts</div>
+    <div id="keys-search-row"><span class="codicon codicon-search"></span><input id="keys-search" type="search" placeholder="Search by action or keys…" autocomplete="off" spellcheck="false"></div>
+    <div id="keys-list"></div>
+    <div class="modal-actions">
+      <button id="keys-reset">Reset to defaults</button>
+      <button id="keys-done">Done</button>
+    </div>
+  </div>
+</div>
+<div id="font-samples-backdrop" class="hidden">
+  <section id="font-samples-modal" role="dialog" aria-modal="true" aria-labelledby="font-samples-title">
+    <header id="font-samples-head">
+      <div>
+        <div id="font-samples-title">Font size samples</div>
+        <div id="font-samples-hint">Up / Down selects · Left / Right resizes</div>
+      </div>
+      <button id="font-samples-close" type="button" title="Close font size samples" aria-label="Close font size samples"><span class="codicon codicon-close"></span></button>
+    </header>
+    <div id="font-samples-body">
+      <nav id="font-samples-list" role="listbox" aria-label="Font size categories"></nav>
+      <main id="font-samples-workspace">
+        <div id="font-samples-selection-head">
+          <span id="font-samples-selection-label"></span>
+          <span id="font-samples-selection-value"></span>
+        </div>
+        <div id="font-samples-preview" aria-live="polite"></div>
+        <div id="font-samples-controls">
+          <button id="font-samples-minus" type="button" title="Decrease size" aria-label="Decrease size">−</button>
+          <input id="font-samples-range" type="range" min="8" max="32" step="1" aria-label="Selected font size">
+          <button id="font-samples-plus" type="button" title="Increase size" aria-label="Increase size">+</button>
+          <button id="font-samples-reset" type="button">Reset</button>
+        </div>
+      </main>
+    </div>
+  </section>
+</div>
+<div id="lsp-backdrop" class="hidden">
+  <div id="lsp-modal" role="dialog" aria-modal="true" aria-labelledby="lsp-modal-title">
+    <div id="lsp-modal-head">
+      <div>
+        <div id="lsp-modal-title">Language servers</div>
+        <div id="lsp-modal-summary">Detecting installed servers…</div>
+      </div>
+      <div id="lsp-modal-head-actions">
+        <select id="lsp-project-scope" aria-label="Language server project scope"></select>
+        <button id="lsp-enabled-toggle" type="button" aria-label="Enable or disable language servers">on</button>
+        <button id="lsp-panel-close" type="button" title="Close" aria-label="Close language servers"><span class="codicon codicon-close"></span></button>
+      </div>
+    </div>
+    <div id="lsp-panel-status" class="hidden"></div>
+    <div id="lsp-server-list"></div>
+    <div id="lsp-panel-actions">
+      <button id="lsp-install-all" type="button">Install all missing</button>
+      <button id="lsp-panel-done" type="button">Done</button>
+    </div>
+  </div>
+</div>
+<div id="quick-open-backdrop" class="hidden">
+  <div id="quick-open" role="dialog" aria-modal="true" aria-label="Quick Open">
+    <div id="quick-open-input-row">
+      <span class="codicon codicon-search"></span>
+      <input id="quick-open-input" placeholder="Open file, terminal, symbol, or command…" autocomplete="off" spellcheck="false">
+      <span id="quick-open-hint">↑↓ select · Enter open · Esc close</span>
+    </div>
+    <div id="quick-open-results" role="listbox"></div>
+  </div>
+</div>
+<div id="sidebar-resizer"></div>
+<div id="main">
+  <div id="file-tabs-bar" class="hidden">
+    <div id="file-tabs" role="tablist" aria-label="Open files"></div>
+    <button id="python-debug-start" hidden title="Debug Python script or module (Alt+1); toggle breakpoint (Alt+2)" aria-label="Debug Python"><span class="codicon codicon-debug-alt"></span></button>
+    <div id="file-tabs-actions">
+      <button id="file-tabs-more" title="File tab settings" aria-label="File tab settings"><span class="codicon codicon-chevron-down"></span></button>
+      <button id="file-tabs-notebook" title="Quick notebook" aria-label="Quick notebook"><span class="note-taking-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M10 15q-.425 0-.712-.288T9 14v-2.425q0-.4.15-.763t.425-.637l8.6-8.6q.3-.3.675-.45t.75-.15q.4 0 .763.15t.662.45L22.425 3q.275.3.425.663T23 4.4t-.137.738t-.438.662l-8.6 8.6q-.275.275-.637.438t-.763.162zm9.6-9.2l1.425-1.4l-1.4-1.4L18.2 4.4zM5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h6.5q.35 0 .575.175t.35.45t.087.55t-.287.525l-4.65 4.65q-.275.275-.425.638T7 10.75V15q0 .825.588 1.412T9 17h4.225q.4 0 .763-.15t.637-.425L19.3 11.75q.25-.25.525-.288t.55.088t.45.35t.175.575V19q0 .825-.587 1.413T19 21z"/></svg></span></button>
+      <button id="file-tabs-markdown" class="hidden" title="Markdown view" aria-label="Markdown view" aria-pressed="false"><span class="codicon codicon-markdown"></span></button>
+    </div>
+  </div>
+  <div id="editor-area" class="hidden">
+    <section id="python-debug-panel" hidden aria-label="Python debugger">
+      <div id="python-debug-bar" role="group" aria-label="Debug controls">
+        <button data-action="continue" title="Continue · Alt+1" aria-label="Continue"><span class="codicon codicon-debug-continue"></span></button>
+        <button data-action="pause" title="Pause · Alt+6" aria-label="Pause"><span class="codicon codicon-debug-pause"></span></button>
+        <button data-action="next" title="Step over · Alt+3" aria-label="Step over"><span class="codicon codicon-debug-step-over"></span></button>
+        <button data-action="stepIn" title="Step into · Alt+4" aria-label="Step into"><span class="codicon codicon-debug-step-into"></span></button>
+        <button data-action="stepOut" title="Step out · Alt+5" aria-label="Step out"><span class="codicon codicon-debug-step-out"></span></button>
+        <button data-action="restart" hidden title="Restart debug run" aria-label="Restart debug run"><span class="codicon codicon-debug-restart"></span></button>
+        <button data-action="stop" title="Stop · Alt+7" aria-label="Stop"><span class="codicon codicon-debug-stop"></span></button>
+        <button id="python-debug-toggle-details" title="Debug details" aria-label="Debug details" aria-expanded="false" aria-controls="python-debug-details"><span class="codicon codicon-inspect"></span></button>
+        <button id="python-debug-dock" title="Dock debugger over the sidebar" aria-label="Dock debugger over the sidebar" aria-pressed="false"><span class="codicon codicon-layout-sidebar-left"></span></button>
+        <button id="python-debug-warning" hidden title="Show debugger warning" aria-label="Show debugger warning" aria-expanded="false" aria-controls="python-debug-error"><span class="codicon codicon-warning"></span></button>
+        <button id="python-debug-location" hidden><span class="codicon codicon-debug-stackframe" aria-hidden="true"></span><span></span></button>
+      </div>
+      <div id="python-debug-details" hidden>
+        <div class="td-debug-tablist" role="tablist" aria-label="Debugger information">
+          <button id="python-debug-tab-variables" role="tab" aria-selected="true" aria-controls="python-debug-inspector">Variables</button>
+          <button id="python-debug-tab-stack" role="tab" aria-selected="false" aria-controls="python-debug-stack" tabindex="-1">Threads &amp; Stack</button>
+          <button id="python-debug-tab-output" role="tab" aria-selected="false" aria-controls="python-debug-console" tabindex="-1">Output</button>
+        </div>
+        <div id="python-debug-status" role="status"></div>
+        <div id="python-debug-inspector" role="tabpanel" aria-labelledby="python-debug-tab-variables" tabindex="0"></div>
+        <div id="python-debug-stack" role="tabpanel" aria-labelledby="python-debug-tab-stack" tabindex="0" hidden></div>
+        <div id="python-debug-console" role="tabpanel" aria-labelledby="python-debug-tab-output" tabindex="0" hidden><pre></pre></div>
+        <div class="td-debug-resize" aria-hidden="true">
+          <span data-edge="n"></span><span data-edge="ne"></span><span data-edge="e"></span><span data-edge="se"></span>
+          <span data-edge="s"></span><span data-edge="sw"></span><span data-edge="w"></span><span data-edge="nw"></span>
+        </div>
+      </div>
+      <div id="python-debug-error" hidden role="status"></div>
+    </section>
+    <div id="file-editor-workspace">
+      <div id="monaco-host"></div>
+      <div id="markdown-file-view" class="markdown hidden" tabindex="0" aria-label="Rendered Markdown"></div>
+      <div id="media-file-view" class="hidden" tabindex="0" aria-label="Media preview"></div>
+      <div id="file-unavailable" class="hidden" tabindex="-1" role="alert">
+        <span class="codicon codicon-warning"></span>
+        <div id="file-unavailable-title"></div>
+        <div id="file-unavailable-detail"></div>
+        <div id="file-unavailable-actions">
+          <button id="file-unavailable-retry" type="button">Try again</button>
+          <button id="file-unavailable-close" type="button">Close tab</button>
+        </div>
+      </div>
+      <div id="secondary-editor-pane" class="hidden">
+        <div id="secondary-editor-head">
+          <select id="secondary-file-select" aria-label="Secondary file"></select>
+          <button id="secondary-diff-toggle" title="Compare files" aria-label="Compare files"><span class="codicon codicon-diff"></span></button>
+          <button id="secondary-editor-close" title="Close split" aria-label="Close split"><span class="codicon codicon-close"></span></button>
+        </div>
+        <div id="secondary-editor-host"></div>
+      </div>
+      <aside id="file-inspector" class="hidden">
+        <div id="file-inspector-head">
+          <span id="file-inspector-title"></span>
+          <button id="file-inspector-refresh" title="Refresh" aria-label="Refresh"><span class="codicon codicon-refresh"></span></button>
+          <button id="file-inspector-close" title="Close" aria-label="Close"><span class="codicon codicon-close"></span></button>
+        </div>
+        <div id="file-inspector-body"></div>
+      </aside>
+    </div>
+  </div>
+  <div id="file-history-diff-pane" class="hidden" aria-label="File history comparison">
+    <div id="file-history-diff-toolbar" class="hidden">
+      <button id="file-history-diff-previous" type="button" title="Previous change" aria-label="Previous change"><span class="codicon codicon-chevron-up"></span></button>
+      <span id="file-history-diff-position"></span>
+      <button id="file-history-diff-next" type="button" title="Next change" aria-label="Next change"><span class="codicon codicon-chevron-down"></span></button>
+    </div>
+    <div id="file-history-preview-empty">Select a version to preview it.</div>
+    <div id="file-history-editor-host" class="hidden"></div>
+    <div id="file-history-preview" class="hidden"></div>
+  </div>
+  <div id="git-review-area" class="hidden">
+    <div id="git-review-head">
+      <div id="git-review-title-group">
+        <span id="git-review-title"></span>
+        <span id="git-review-scope"></span>
+      </div>
+      <div id="git-review-conflict-controls" class="hidden">
+        <span id="git-review-conflict-position"></span>
+        <div id="git-review-conflict-sources" role="group" aria-label="Merge comparison source">
+          <button data-source="base" title="Compare merge base with result">Base</button>
+          <button data-source="ours" title="Compare our version with result">Ours</button>
+          <button data-source="theirs" title="Compare incoming version with result">Theirs</button>
+        </div>
+        <button id="git-review-conflict-stage" title="Save and stage this resolved file, then open the next conflict">Stage result &amp; next</button>
+      </div>
+      <div id="git-review-actions">
+        <button id="git-review-previous" title="Previous changed section" aria-label="Previous changed section"><span class="codicon codicon-chevron-up"></span></button>
+        <span id="git-review-position">0/0</span>
+        <button id="git-review-next" title="Next changed section" aria-label="Next changed section"><span class="codicon codicon-chevron-down"></span></button>
+        <button id="git-review-layout" title="Toggle inline/side-by-side diff" aria-label="Toggle inline or side-by-side diff"><span class="codicon codicon-split-horizontal"></span></button>
+        <button id="git-review-open-file" title="Open working file" aria-label="Open working file"><span class="codicon codicon-go-to-file"></span></button>
+        <button id="git-review-close" title="Close Git diff" aria-label="Close Git diff"><span class="codicon codicon-close"></span></button>
+      </div>
+    </div>
+    <div id="git-review-editor-host"></div>
+  </div>
+  <div id="history-area" class="hidden">
+      <div id="history-head">
+      <button id="history-filter-toggle" title="Filter transcript" aria-label="Filter transcript" aria-expanded="false"><span class="codicon codicon-filter"></span></button>
+      <div id="history-title-group">
+        <span id="history-title"></span>
+      </div>
+      <div id="history-head-actions">
+        <button id="history-notebook-toggle" title="Quick notebook (&#8997;N)" aria-label="Quick notebook"><span class="note-taking-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M10 15q-.425 0-.712-.288T9 14v-2.425q0-.4.15-.763t.425-.637l8.6-8.6q.3-.3.675-.45t.75-.15q.4 0 .763.15t.662.45L22.425 3q.275.3.425.663T23 4.4t-.137.738t-.438.662l-8.6 8.6q-.275.275-.637.438t-.763.162zm9.6-9.2l1.425-1.4l-1.4-1.4L18.2 4.4zM5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h6.5q.35 0 .575.175t.35.45t.087.55t-.287.525l-4.65 4.65q-.275.275-.425.638T7 10.75V15q0 .825.588 1.412T9 17h4.225q.4 0 .763-.15t.637-.425L19.3 11.75q.25-.25.525-.288t.55.088t.45.35t.175.575V19q0 .825-.587 1.413T19 21z"/></svg></span></button>
+      </div>
+    </div>
+    <div id="history-filter-menu" class="hidden" role="menu" aria-label="Transcript filters">
+      <label><input id="history-filter-hide-prompts" type="checkbox"><span>Hide prompts</span></label>
+      <label><input id="history-filter-prompts-only" type="checkbox"><span>Show only prompts</span></label>
+      <label><input id="history-filter-responses-only" type="checkbox"><span>Show only responses</span></label>
+      <label><input id="history-filter-hide-thinking" type="checkbox"><span>Hide thinking</span></label>
+      <label><input id="history-filter-code-only" type="checkbox"><span>Show only code</span></label>
+      <label><input id="history-filter-fold-repetitive" type="checkbox"><span>Fold repetitive responses</span></label>
+      <label><input id="history-filter-expand-code" type="checkbox"><span>Expand code</span></label>
+    </div>
+    <div id="history-body"></div>
+    <div id="history-queued" class="hidden" aria-live="polite">
+      <div id="history-queued-head">
+        <button id="history-queued-toggle" type="button" title="Collapse queued messages" aria-label="Collapse queued messages" aria-expanded="true"><span class="codicon codicon-chevron-down"></span></button>
+        <span>Queued</span><span id="history-queued-count"></span>
+      </div>
+      <div id="history-queued-items"></div>
+    </div>
+    <div id="history-thinking-banner" class="hidden" aria-live="polite">
+      <span id="history-thinking-duration"></span>
+      <span id="history-thinking-activity"></span>
+    </div>
+    <div id="history-composer">
+      <div id="history-prompt-wrap">
+        <div id="history-prompt-row">
+          <textarea id="history-prompt" rows="1" placeholder="Continue session&hellip;" spellcheck="false"></textarea>
+          <div id="history-send-split">
+            <button id="history-send" type="button" title="Send prompt" aria-label="Send prompt"><span class="codicon codicon-send"></span></button>
+            <button id="history-send-menu-toggle" type="button" title="More send options" aria-label="More send options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-chevron-down"></span></button>
+            <div id="history-send-menu" class="hidden" role="menu">
+              <button id="history-stop" class="hidden" type="button" role="menuitem"><span class="codicon codicon-debug-stop"></span><span>Stop response</span></button>
+              <button id="history-escape" type="button" role="menuitem"><span class="codicon codicon-close"></span><span>Send Esc</span></button>
+              <button id="history-queue" type="button" role="menuitem"><span class="codicon codicon-list-ordered"></span><span>Send to queue</span></button>
+              <div id="history-send-extra-controls" role="group" aria-label="Transcript controls">
+                <span id="history-model" class="hidden"></span>
+                <button id="history-prompt-history-btn" type="button" title="Recent prompts" aria-label="Recent prompts" aria-expanded="false"><span class="codicon codicon-history"></span><span class="history-prompt-history-label">Prompt history</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="history-slash-menu" class="hidden" role="listbox" aria-label="Agent commands"></div>
+        <div id="history-prompt-footer">
+          <div id="history-prompt-help"><span id="history-prompt-help-text"></span></div>
+        </div>
+      </div>
+    </div>
+    <div id="history-prompt-history" class="hidden" role="dialog" aria-label="Recent prompts">
+      <div id="history-prompt-history-head">Recent prompts</div>
+      <div id="history-prompt-history-items"></div>
+    </div>
+  </div>
+  <div id="terminal-area">
+      <div id="terminal-actions" class="vscode-terminal-actions">
+      <button id="vscode-terminal-resync-btn" title="Resync terminal content" aria-label="Resync terminal content"><span class="codicon codicon-refresh"></span></button>
+      <button id="vscode-history-btn" class="transcript-unavailable" title="Open transcript" aria-label="Open transcript"><span class="codicon codicon-comment-discussion"></span></button>
+      <button id="vscode-scroll-bottom-btn" title="Scroll terminal to bottom" aria-label="Scroll terminal to bottom"><span class="codicon codicon-fold-down"></span></button>
+      <button id="notebook-toggle" title="Quick notebook (&#8997;N)" aria-label="Quick notebook"><span class="note-taking-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M10 15q-.425 0-.712-.288T9 14v-2.425q0-.4.15-.763t.425-.637l8.6-8.6q.3-.3.675-.45t.75-.15q.4 0 .763.15t.662.45L22.425 3q.275.3.425.663T23 4.4t-.137.738t-.438.662l-8.6 8.6q-.275.275-.637.438t-.763.162zm9.6-9.2l1.425-1.4l-1.4-1.4L18.2 4.4zM5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h6.5q.35 0 .575.175t.35.45t.087.55t-.287.525l-4.65 4.65q-.275.275-.425.638T7 10.75V15q0 .825.588 1.412T9 17h4.225q.4 0 .763-.15t.637-.425L19.3 11.75q.25-.25.525.088t.45.35t.175.575V19q0 .825-.587 1.413T19 21z"/></svg></span></button>
+      </div>
+  <button id="terminal-history-more" class="hidden" title="Open transcript to see more history" aria-label="Open transcript to see more history"><span class="codicon codicon-comment-discussion"></span><span>More transcript history</span></button>
+  <div id="terminal-find" class="hidden" role="search" aria-label="Search terminal output">
+    <input id="terminal-find-input" placeholder="Find in terminal" autocomplete="off" spellcheck="false">
+    <span id="terminal-find-count" aria-live="polite"></span>
+    <button id="terminal-find-previous" title="Previous match" aria-label="Previous match"><span class="codicon codicon-arrow-up"></span></button>
+    <button id="terminal-find-next" title="Next match" aria-label="Next match"><span class="codicon codicon-arrow-down"></span></button>
+    <button id="terminal-find-close" title="Close terminal search" aria-label="Close terminal search"><span class="codicon codicon-close"></span></button>
+  </div>
+  <div id="initial-loading-state" class="loading">
+    <div id="initial-loading-line" role="status" aria-live="polite"><span id="initial-loading-spinner" aria-hidden="true"></span><span id="initial-loading-message">loading TermDeck&hellip;</span></div>
+    <section id="initial-loading-recovery" class="hidden" aria-label="TermDeck loading recovery">
+      <button id="initial-loading-recovery-close" type="button" title="Hide" aria-label="Hide"><span class="codicon codicon-close"></span></button>
+      <div id="initial-loading-recovery-title">Taking longer than expected</div>
+      <div id="initial-loading-recovery-description">Sign in again to refresh your remote login, or restart TermDeck while keeping running terminals alive.</div>
+      <div id="initial-loading-recovery-actions">
+        <button id="initial-loading-login" class="hidden" type="button"><span class="codicon codicon-sign-in"></span> Sign in again</button>
+        <button id="initial-loading-markdown" type="button"><span class="codicon codicon-comment-discussion"></span> Switch to Transcript</button>
+        <button id="initial-loading-refresh" type="button"><span class="codicon codicon-refresh"></span> Refresh page</button>
+        <button id="initial-loading-restart" type="button"><span class="codicon codicon-debug-restart"></span> Restart server</button>
+        <button id="initial-loading-stop-terminals" type="button"><span class="codicon codicon-debug-stop"></span> Stop running terminals</button>
+      </div>
+      <div id="initial-loading-stop-warning">Stopping terminals interrupts work currently in progress. Tabs, transcripts, and history remain available and can be restarted later.</div>
+      <div id="initial-loading-recovery-status" role="status" aria-live="polite"></div>
+    </section>
+  </div>
+  <div id="empty-state" role="status" aria-live="polite" style="display: none">no terminals &mdash; press + to open one</div>
+  </div>
+  <div id="problems-panel" class="hidden">
+    <div id="problems-head"><span>Problems</span><span id="problems-count"></span><button id="problems-refresh" title="Refresh problems"><span class="codicon codicon-refresh"></span></button><button id="problems-close" title="Close problems"><span class="codicon codicon-close"></span></button></div>
+    <div id="problems-list"></div>
+  </div>
+  <aside id="conversation-outline" class="hidden">
+    <div id="conversation-outline-head"><span>Conversation outline</span><button id="conversation-outline-refresh" title="Refresh outline"><span class="codicon codicon-refresh"></span></button><button id="conversation-outline-close" title="Close outline"><span class="codicon codicon-close"></span></button></div>
+    <div id="conversation-outline-filters" role="group" aria-label="Conversation filters">
+      <label><input id="outline-filter-prompts-only" type="checkbox">Only prompts</label>
+      <label><input id="outline-filter-responses-only" type="checkbox">Only responses</label>
+      <label><input id="outline-filter-code-only" type="checkbox">Only code</label>
+    </div>
+    <div id="conversation-outline-list"></div>
+  </aside>
+  <div id="bottombar">
+    <button id="history-btn" class="transcript-unavailable" title="Open transcript" aria-label="Open transcript"><span class="codicon codicon-comment-discussion"></span></button>
+    <button id="terminal-resync-btn" title="Resync terminal content" aria-label="Resync terminal content"><span class="codicon codicon-refresh"></span></button>
+    <button id="scroll-bottom-btn" title="Scroll terminal to bottom" aria-label="Scroll terminal to bottom"><span class="codicon codicon-fold-down"></span></button>
+    <button id="history-scroll-bottom" class="hidden" title="Scroll transcript to bottom" aria-label="Scroll transcript to bottom"><span class="codicon codicon-fold-down"></span></button>
+    <button id="terminal-debug-toggle" class="hidden" title="Debug terminal · type into it" aria-label="Debug terminal" aria-pressed="false"><span class="codicon codicon-debug"></span></button>
+    <button id="history-edits-toggle" class="hidden" title="Collapse all code edits" aria-label="Collapse all code edits">
+      <span class="codicon codicon-collapse-all"></span>
+    </button>
+    <button id="reveal-session-btn" title="Select current terminal in terminal list" aria-label="Select current terminal in terminal list"><span class="codicon codicon-target"></span></button>
+    <button id="file-history-toggle" class="hidden" title="File history" aria-label="File history" aria-pressed="false"><span class="codicon codicon-history"></span></button>
+    <button id="editor-wrap-toggle" title="Editor no wrap: off" aria-label="Toggle editor no wrap" aria-pressed="false"><span class="codicon codicon-word-wrap"></span></button>
+    <button id="file-split-toggle" class="hidden" title="Compare / split editor" aria-label="Compare / split editor"><span class="codicon codicon-split-horizontal"></span></button>
+    <button id="session-description-toggle" title="Edit session description · click again to close" aria-label="Edit session description" aria-pressed="false"><span class="codicon codicon-note"></span></button>
+    <button id="attach-btn" title="Attach file/image → inserts its path (also paste or drag-drop onto the terminal)"><span class="codicon codicon-cloud-upload"></span></button>
+    <button id="conversation-outline-toggle" class="transcript-unavailable" title="Conversation outline" aria-label="Conversation outline"><span class="codicon codicon-list-tree"></span></button>
+    <button id="problems-toggle" title="Problems" aria-label="Problems"><span class="codicon codicon-warning"></span></button>
+    <div id="file-breadcrumbs" class="hidden" aria-label="Active file breadcrumbs"></div>
+    <span id="status-name"></span>
+    <span id="lsp-status" class="hidden"></span>
+    <span id="terminal-age" class="hidden"></span>
+    <span id="status-usage" class="hidden" title=""></span>
+    <span id="history-meta" class="hidden"></span>
+    <span id="access-mode-badge" class="hidden" title="This TermDeck server blocks terminal input and all changes">read only</span>
+    <span class="footer-spacer"></span>
+    <div id="bottombar-stats" role="button" tabindex="0" title="CPU and memory usage · click for maintenance" aria-label="CPU and memory usage; open maintenance menu" aria-haspopup="menu">
+      <span id="stat-text"></span>
+      <canvas id="stat-spark" width="36" height="20"></canvas>
+    </div>
+  </div>
+  <section id="session-description-drawer" class="hidden" role="dialog" aria-modal="false" aria-labelledby="session-description-title">
+    <div id="session-description-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize session description"></div>
+    <div id="session-description-head">
+      <div>
+        <div id="session-description-title">Session description</div>
+        <div id="session-description-session"></div>
+      </div>
+      <button id="session-description-close" type="button" title="Close description editor" aria-label="Close description editor"><span class="codicon codicon-close"></span></button>
+    </div>
+    <textarea id="session-description-input" spellcheck="true" placeholder="Add context, studies, or links for this session…"></textarea>
+    <div id="session-description-actions">
+      <span id="session-description-status"></span>
+    </div>
+  </section>
+</div>
+<div id="notebook-panel" class="hidden">
+  <div id="notebook-resizer" role="separator" aria-orientation="vertical" aria-label="Resize notebook"></div>
+  <div id="notebook-head">
+    <div id="notebook-tabs" role="tablist" aria-label="Quick notes"></div>
+    <span id="notebook-message" class="hidden" role="status"></span>
+    <span id="notebook-actions">
+      <button id="notebook-new" title="New note" aria-label="New note"><span class="codicon codicon-add"></span></button>
+      <button id="notebook-find" title="Find in note" aria-label="Find in note"><span class="codicon codicon-search"></span></button>
+      <button id="notebook-head-toggle" class="on" title="Close notebook" aria-label="Close notebook" aria-pressed="true"><span class="note-taking-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path fill="currentColor" d="M10 15q-.425 0-.712-.288T9 14v-2.425q0-.4.15-.763t.425-.637l8.6-8.6q.3-.3.675-.45t.75-.15q.4 0 .763.15t.662.45L22.425 3q.275.3.425.663T23 4.4t-.137.738t-.438.662l-8.6 8.6q-.275.275-.637.438t-.763.162zm9.6-9.2l1.425-1.4l-1.4-1.4L18.2 4.4zM5 21q-.825 0-1.412-.587T3 19V5q0-.825.588-1.412T5 3h6.5q.35 0 .575.175t.35.45t.087.55t-.287.525l-4.65 4.65q-.275.275-.425.638T7 10.75V15q0 .825.588 1.412T9 17h4.225q.4 0 .763-.15t.637-.425L19.3 11.75q.25-.25.525-.288t.55.088t.45.35t.175.575V19q0 .825-.587 1.413T19 21z"/></svg></span></button>
+    </span>
+    <button id="notebook-history" title="Earlier versions of this note" aria-label="Earlier versions of this note" aria-pressed="false"><span class="codicon codicon-history"></span></button>
+    <button id="notebook-note-history-restore" class="hidden" title="Put this version back into the note" aria-label="Restore this version"><span class="codicon codicon-discard"></span></button>
+  </div>
+  <div id="notebook-recent-copies">
+    <div id="notebook-recent-copies-head"><span>Recent copied text</span><span id="notebook-recent-copies-count"></span></div>
+    <div id="notebook-recent-copies-items"></div>
+  </div>
+  <div id="notebook-note-history">
+    <div id="notebook-note-history-head">
+      <span>Earlier versions</span><span id="notebook-note-history-count"></span>
+    </div>
+    <div id="notebook-note-history-body">
+      <div id="notebook-note-history-items" role="listbox" aria-label="Earlier versions of this note"></div>
+      <pre id="notebook-note-history-preview"></pre>
+    </div>
+  </div>
+  <div id="notebook-find-bar" class="hidden">
+    <div class="notebook-find-row">
+      <input id="notebook-find-query" placeholder="Find in note" spellcheck="false">
+      <span id="notebook-find-count"></span>
+      <button id="notebook-find-prev" title="Previous match"><span class="codicon codicon-chevron-up"></span></button>
+      <button id="notebook-find-next" title="Next match"><span class="codicon codicon-chevron-down"></span></button>
+      <button id="notebook-replace-toggle" title="Show replace"><span class="codicon codicon-replace"></span></button>
+      <button id="notebook-find-close" title="Close find"><span class="codicon codicon-close"></span></button>
+    </div>
+    <div id="notebook-replace-row" class="hidden">
+      <input id="notebook-replace-query" placeholder="Replace with" spellcheck="false">
+      <button id="notebook-replace-one" title="Replace current match">Replace</button>
+      <button id="notebook-replace-all" title="Replace all matches">All</button>
+    </div>
+  </div>
+  <div id="notebook-editor-host"></div>
+  <div id="notebook-help">Plain-text notes autosave</div>
+</div>
+<div id="selection-actions" class="hidden" role="menu" aria-label="Selection actions">
+  <button id="selection-copy" class="selection-action-icon-button" type="button" role="menuitem" title="Copy selection" aria-label="Copy selection"><span class="codicon codicon-copy" aria-hidden="true"></span></button>
+  <div class="selection-action-submenu">
+    <button class="selection-action-trigger selection-action-icon-button" type="button" role="menuitem" title="Note actions" aria-label="Note actions" aria-haspopup="menu"><span class="codicon codicon-note" aria-hidden="true"></span></button>
+    <div class="selection-action-submenu-items" role="menu">
+      <button id="selection-note-new" type="button" role="menuitem" title="Create a new note from the selection"><span class="codicon codicon-new-file" aria-hidden="true"></span><span>New note</span></button>
+      <button id="selection-note-append" type="button" role="menuitem" title="Append selection to the active note"><span class="codicon codicon-comment-add" aria-hidden="true"></span><span>Append to note</span></button>
+    </div>
+  </div>
+  <div class="selection-action-submenu">
+    <button class="selection-action-trigger selection-action-icon-button" type="button" role="menuitem" title="Search actions" aria-label="Search actions" aria-haspopup="menu"><span class="codicon codicon-search" aria-hidden="true"></span></button>
+    <div class="selection-action-submenu-items" role="menu">
+      <button id="selection-search-content" type="button" role="menuitem" title="Search within files using the selection"><span class="codicon codicon-search" aria-hidden="true"></span><span>File contents</span></button>
+      <button id="selection-search-file" type="button" role="menuitem" title="Find a file matching the selection"><span class="codicon codicon-symbol-file" aria-hidden="true"></span><span>File name</span></button>
+    </div>
+  </div>
+  <div id="selection-copy-history-panel" class="hidden" role="dialog" aria-label="Recently copied text"></div>
+</div>
+<div id="history-search-backdrop" class="hidden">
+  <div id="history-search-modal">
+    <div id="history-search-head">
+      <span id="history-search-title">History match</span>
+      <button id="history-search-close" title="Close history match">&#10005;</button>
+    </div>
+    <div id="history-search-context"></div>
+    <div id="history-search-actions">
+      <button id="history-search-open"></button>
+    </div>
+  </div>
+</div>
+<div id="settings-popover" class="hidden"></div>
+<div id="context-menu" class="hidden"></div>
+<div id="terminal-process-report-backdrop" class="hidden">
+  <section id="terminal-process-report" role="dialog" aria-modal="true" aria-labelledby="terminal-process-report-title">
+    <div id="terminal-process-report-head">
+      <span id="terminal-process-report-title">Terminal process report</span>
+      <button id="terminal-process-report-close" title="Close process report" aria-label="Close process report"><span class="codicon codicon-close"></span></button>
+    </div>
+    <div id="terminal-process-report-status" aria-live="polite"></div>
+    <pre id="terminal-process-report-text" tabindex="0" aria-label="Terminal process report contents"></pre>
+  </section>
+</div>
+<div id="modal-backdrop" class="hidden">
+  <form id="modal" autocomplete="off">
+    <div class="modal-title">New terminal</div>
+    <label>Model<select id="modal-model">
+      <option value="codex">Codex</option>
+      <option value="claude">Claude</option>
+      <option value="agy">AGY</option>
+      <option value="none">Shell</option>
+    </select></label>
+    <label id="modal-model-name-field">Model ID (optional)<input id="modal-model-name" list="modal-model-ids" placeholder="agent default" spellcheck="false" autocomplete="off"><small id="modal-model-help"></small></label>
+    <datalist id="modal-model-ids"></datalist>
+    <label id="modal-model-effort-field" class="hidden">Reasoning level<select id="modal-model-effort"></select></label>
+    <label id="modal-disable-effects-field" class="modal-checkbox-label"><span><input id="modal-disable-effects" type="checkbox">Disable the agent's visual effects</span></label>
+    <label id="modal-permission-field">Permission<select id="modal-permission"></select></label>
+    <label id="modal-additional-args-field">Additional start parameters (optional)<input id="modal-additional-args" placeholder="e.g. --flag value" spellcheck="false" autocomplete="off"><small>Matching generated options are replaced; other parameters are appended.</small></label>
+    <label>Session name / Resume existing session<input id="modal-session-title" list="modal-session-refs" placeholder="optional: name this terminal or saved ID/name to resume" spellcheck="false"></label>
+    <datalist id="modal-session-refs"></datalist>
+    <label>How many<input id="modal-count" type="number" min="1" max="20" value="1" inputmode="numeric"></label>
+    <label>Directory<div id="modal-project-picker"><input id="modal-cwd" placeholder="~/projects/my-app" spellcheck="false"><button id="modal-project-add-btn" type="button" title="Add project folder" aria-label="Add project folder"><span class="codicon codicon-new-folder"></span></button></div></label>
+    <div id="modal-progress" class="hidden" role="status" aria-live="polite"><span class="worktree-spinner" aria-hidden="true"></span><span id="modal-progress-label">Opening terminal…</span></div>
+    <div id="modal-error" class="hidden" role="alert" aria-live="assertive">
+      <div id="modal-error-message"></div>
+      <button id="modal-error-install" class="hidden" type="button">Install with Homebrew</button>
+    </div>
+    <div class="modal-actions">
+      <button id="modal-cancel" type="button">Cancel</button>
+      <button id="modal-create" class="modal-primary" type="submit">Open</button>
+    </div>
+  </form>
+</div>
+<div id="restart-modal-backdrop" class="hidden">
+  <form id="restart-modal" autocomplete="off">
+    <div class="modal-title">Restart with…</div>
+    <div id="restart-modal-session"></div>
+    <label id="restart-modal-permission-field">Permission<select id="restart-modal-permission"></select></label>
+    <label id="restart-modal-model-field">Model (optional)<input id="restart-modal-model" list="restart-modal-model-ids" placeholder="unchanged" spellcheck="false" autocomplete="off"><small id="restart-modal-model-help"></small></label>
+    <datalist id="restart-modal-model-ids"></datalist>
+    <label id="restart-modal-model-effort-field" class="hidden">Reasoning level<select id="restart-modal-model-effort"></select></label>
+    <label id="restart-modal-disable-effects-field" class="modal-checkbox-label"><span><input id="restart-modal-disable-effects" type="checkbox">Disable the agent's visual effects</span></label>
+    <label>Additional start parameters (optional)<input id="restart-modal-additional-args" placeholder="e.g. --flag value" spellcheck="false" autocomplete="off"><small>Matching options on the current command are replaced; other parameters are appended.</small></label>
+    <div id="restart-modal-command" class="restart-modal-command"></div>
+    <div id="restart-modal-error" class="hidden" role="alert" aria-live="assertive"></div>
+    <div class="modal-actions">
+      <button id="restart-modal-cancel" type="button">Cancel</button>
+      <button id="restart-modal-confirm" class="modal-primary" type="submit">Restart</button>
+    </div>
+  </form>
+</div>
+<div id="worktree-modal-backdrop" class="hidden">
+  <div id="worktree-modal">
+  <div class="modal-title">New worktree</div>
+  <div id="worktree-modal-project"></div>
+  <label>Worktree name <span class="worktree-field-hint">(names the folder; defaults to the branch)</span><input id="worktree-name" placeholder="e.g. review" spellcheck="false" autocomplete="off"></label>
+  <label for="worktree-base-ref">Branch to check out</label>
+  <div id="worktree-base-ref-field">
+    <input id="worktree-base-ref" role="combobox" aria-expanded="false" aria-controls="worktree-base-ref-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="type to filter branches">
+    <button id="worktree-base-ref-toggle" type="button" tabindex="-1" title="Show all branches" aria-label="Show all branches"><span class="codicon codicon-chevron-down"></span></button>
+    <div id="worktree-base-ref-list" class="hidden" role="listbox" aria-label="Branches"></div>
+  </div>
+  <label>New branch <span class="worktree-field-hint">(optional; leave empty to work on the branch above)</span><input id="worktree-branch" placeholder="branch to create from it" spellcheck="false"></label>
+  <label for="worktree-location">Worktree folder <span class="worktree-field-hint">(the exact folder the code is checked out in)</span></label>
+  <div id="worktree-location-row">
+    <input id="worktree-location" placeholder="full path of the new worktree folder" spellcheck="false" autocomplete="off">
+    <button id="worktree-location-browse" type="button" title="Choose the folder to put it in">Browse…</button>
+  </div>
+  <div id="worktree-location-hint">A branch can only be checked out in one worktree at a time.</div>
+  <div id="worktree-modal-progress" class="hidden" role="status" aria-live="polite">
+    <div id="worktree-modal-progress-head"><span class="worktree-spinner" aria-hidden="true"></span><span id="worktree-modal-progress-label">Creating worktree…</span></div>
+    <div id="worktree-modal-progress-commands"></div>
+  </div>
+  <div id="worktree-modal-error" class="hidden" role="alert">
+    <span id="worktree-modal-error-text"></span>
+    <button id="worktree-modal-open-existing" type="button" class="hidden">Open it as is</button>
+  </div>
+    <div class="modal-actions">
+      <button id="worktree-modal-cancel">Cancel</button>
+      <button id="worktree-modal-create">Create</button>
+    </div>
+  </div>
+</div>
+<div id="worktree-result-backdrop" class="hidden">
+  <div id="worktree-result" role="dialog" aria-modal="true" aria-labelledby="worktree-result-title">
+    <div class="modal-title" id="worktree-result-title">Worktree created</div>
+    <div id="worktree-result-name"></div>
+    <a id="worktree-result-link"></a>
+    <div id="worktree-result-hint">Click the address to open it here, or use the button below for a new tab.</div>
+    <div id="worktree-result-path"></div>
+    <div class="modal-actions">
+      <a id="worktree-result-open-tab" class="modal-primary" target="_blank" rel="noopener">Open in new tab</a>
+      <button id="worktree-result-close">Done</button>
+    </div>
+  </div>
+</div>
+<script src="/static/dialogs.js?v=20260904-model-picker"></script>
+<script src="/static/loading_recovery.js?v=20261017-recovery-close"></script>
+<script src="/static/vendor/xterm.js"></script>
+<script src="/static/vendor/addon-fit.js"></script>
+<script src="/static/vendor/addon-webgl.js"></script>
+<script src="/static/vendor/addon-search.js"></script>
+<script src="/static/vendor/marked.min.js"></script>
+<script src="/static/vendor/monaco/vs/loader.js"></script>
+<script src="/filebrowser/static/file_browser_shared.js"></script>
+<script src="/static/lsp_transport.js"></script>
+<script src="/static/lsp_conversions.js"></script>
+<script src="/static/lsp_client.js"></script>
+<script src="/static/unicorn_lang.js"></script>
+<!-- One class, split across files: app.js declares TermdeckApp (constants, constructor, core);
+     the app_*.js files attach method groups to its prototype; app_boot.js instantiates. Order matters. -->
+<script src="/static/app.js?v=20261017-send-esc"></script>
+<script src="/static/app_search_git.js?v=20261202-terminal-find"></script>
+<script src="/static/app_root_file_history.js"></script>
+<script src="/static/app_markdown_files.js?v=20261017-send-esc"></script>
+<script src="/static/app_terminal.js?v=20261202-terminal-find"></script>
+<script src="/static/app_terminal_debug.js"></script>
+<script src="/static/app_settings_ui.js?v=20261128-find-close"></script>
+<script src="/static/app_misc_ui.js?v=20260917-info-copy"></script>
+<script src="/static/python_debug_inspector.js?v=20261128-debug-values"></script>
+<script src="/static/python_debug_panel.js?v=20261128-debug-values"></script>
+<script src="/static/python_debug_ui.js?v=20261128-debug-location"></script>
+<script src="/static/at_core.js"></script>
+<script src="/static/at_sidebar.js"></script>
+<script src="/static/at_tickets.js"></script>
+<script src="/static/at_sessions.js"></script>
+<script src="/static/at_usage.js"></script>
+<script src="/static/at_settings.js"></script>
+<script src="/static/at_questions.js"></script>
+<script src="/static/app_boot.js"></script>
+</body>
+</html>

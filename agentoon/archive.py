@@ -97,9 +97,9 @@ class TaskArchive:
 
     async def ask(self, instructions: str, payload: dict[str, object]) -> str:
         route = self.project.config.select(self.project.config.digestion)
-        prompt = instructions + "\n" + json.dumps(payload, ensure_ascii=False)
+        prompt = json.dumps(payload, ensure_ascii=False)
         raw = await Providers.direct(self.project.root, route, prompt, False, verbose=self.project.verbose,
-                                     settings=self.project.config.prompt)
+                                     settings=self.project.config.prompt, role_instructions=instructions)
         return raw.removeprefix("```json").removesuffix("```").strip()
 
     async def extract(self, scopes: dict[Path, dict[str, str]], domains: dict[str, Path]) -> dict[Path, list[str]]:
@@ -113,13 +113,13 @@ class TaskArchive:
                 owners = {"ops": self.project.checked(Path(".agentoon", "ops"))}
             elif packages and kind in {"domain", "code", "reader"}:
                 owners = {name: domains[name] for name in packages if name in domains}
-            elif (owner := self.project.top_task(folder).parent.parent) != self.project.root:
+            elif (owner := self.project.task_owner(folder)) != self.project.root:
                 owners = {str(owner.relative_to(self.project.root)): owner}
             else:
                 owners = domains
             if not owners:
                 continue
-            raw = await self.ask(Instructions.read('extraction'), {"owners": list(owners), "notes": pair})
+            raw = await self.ask(Instructions.read('extraction', root=self.project.root), {"owners": list(owners), "notes": pair})
             for item in Review.model_validate_json(raw).candidates:
                 if item.domain not in owners or len(item.lesson.splitlines()) != 1 or len(item.lesson) > 600:
                     raise ValueError("Invalid completed task candidate")
@@ -127,7 +127,7 @@ class TaskArchive:
         return grouped
 
     async def select(self, owner: Path, candidates: list[str], pair: dict[str, str]) -> list[str]:
-        raw = await self.ask(Instructions.read('selection'), {
+        raw = await self.ask(Instructions.read('selection', root=self.project.root), {
             "domain": str(owner.relative_to(self.project.root)), "current": pair, "candidates": candidates,
         })
         selected = Selection.model_validate_json(raw)
@@ -139,10 +139,9 @@ class TaskArchive:
         existing = {line.casefold() for value in pair.values() for line in value.splitlines()}
         return list(dict.fromkeys(line for line in lines if line.casefold() not in existing))
 
-    @staticmethod
-    def revisions(scopes: dict[Path, dict[str, str]]) -> dict[Path, int]:
+    def revisions(self, scopes: dict[Path, dict[str, str]]) -> dict[Path, int]:
         return {file: file.stat().st_mtime_ns for folder in scopes
-                for name in (CONFIG, GOAL, TICKET if (folder / TICKET).is_file() else DESCRIPTION, "result.json")
+                for name in (CONFIG, GOAL, self.project.ticket_file(folder).name if self.project.ticket_file(folder).is_file() else DESCRIPTION, "result.json")
                 if (file := folder / name).is_file()}
 
     def destination(self, task: Path) -> Path:

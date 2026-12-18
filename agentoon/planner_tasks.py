@@ -13,7 +13,7 @@ from agentoon.config import DESCRIPTION_LIMIT, Schema, Text
 from agentoon.planner.board import BoardItem
 from agentoon.progress import Progress
 from agentoon.project_map import ProjectMap
-from agentoon.task_description import DESCRIPTION, TICKET, CalendarDate, Size, TaskDescription
+from agentoon.task_description import COMPLETION_NOTE_LIMIT, DESCRIPTION, TICKET, CalendarDate, Size, TaskDescription
 from agentoon.work_tools import Question
 from agentoon.workspace import GOAL, KNOWLEDGE, Workspace
 
@@ -27,6 +27,7 @@ class CardChange(Schema):
     eta_date: CalendarDate | None = None
     size: Size | None = None
     status: Literal["in_progress", "blocked", "backlog"] | None = None
+    blocked_reason: Text | None = Field(default=None, max_length=COMPLETION_NOTE_LIMIT)
 
 
 class DescriptionChange(Schema):
@@ -120,7 +121,7 @@ class PlannerTasks:
                  agents: list[dict[str, Any]]) -> None:
         name = row["name"]
         folder = self.project.task(name)
-        ticket = folder / TICKET
+        ticket = self.project.ticket_file(folder)
         source = folder / GOAL if (folder / GOAL).is_file() else ticket if ticket.is_file() else folder / DESCRIPTION
         goal = source.stat()
         legacy_goal = self.project.read(folder / GOAL) if (folder / GOAL).is_file() else ""
@@ -128,7 +129,7 @@ class PlannerTasks:
         summary, notes = plan.sections(body, legacy_goal) if plan else (legacy_goal, "")
         canonical = ticket if ticket.is_file() else folder / DESCRIPTION
         updated = max(path.stat().st_mtime for path in (folder / GOAL, canonical,
-                      folder / Progress.filename, folder / KNOWLEDGE, folder / "result.json")
+                      folder / Progress.filename, self.project.memory_path(folder, KNOWLEDGE), folder / "result.json")
                       if path.is_file() and not path.is_symlink())
         extra = {key: value for key, value in row.items() if key not in {"subtasks", "working_agents"}}
         extra["updates"] = Activity(folder).updates()
@@ -147,7 +148,7 @@ class PlannerTasks:
             (folder / ".follow-up").is_file() or ProjectMap.pending_follow_up(folder))
         if pending:
             extra["agent_terminal"] = pending
-        extra["interactive"] = row["kind"] == "task" and not (folder / ".run.json").exists()
+        extra["interactive"] = (row["kind"] == "task" or self.project.is_request(folder)) and not (folder / ".run.json").exists()
         extra["has_plan"] = plan is not None
         cards.append(BoardItem(
             id=name, parent_id=parent, title=row["description"] or folder.name,
@@ -168,10 +169,12 @@ class PlannerTasks:
             return
         change = CardChange.model_validate(fields)
         keys = change.model_fields_set - {"id"}
-        if not keys or (len(keys) > 1 and keys - self.fields.keys()):
+        if "blocked_reason" in keys and (keys != {"status", "blocked_reason"} or change.status != "blocked"):
+            raise ValueError("A blocked reason is set only when marking the task blocked")
+        if not keys or (len(keys - {"blocked_reason"}) > 1 and keys - self.fields.keys()):
             raise ValueError("Update estimates, title or status separately")
         folder = self.project.task(change.id)
-        if not (folder / GOAL).is_file() and not (folder / DESCRIPTION).is_file() and not (folder / TICKET).is_file():
+        if not (folder / GOAL).is_file() and not (folder / DESCRIPTION).is_file() and not self.project.ticket_file(folder).is_file():
             raise ValueError("Unknown task")
         with self.project.checked(folder.relative_to(self.project.root) / ".state.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -185,10 +188,12 @@ class PlannerTasks:
                         or ProjectMap.locked(folder) or (folder / Question.filename).exists()):
                     raise ValueError("Only idle, open coordinator plans can change status here")
                 target = "active" if change.status == "in_progress" else change.status
+                reason = change.blocked_reason.strip() if target == "blocked" and change.blocked_reason else None
                 if plan:
-                    self.project.mark(folder, target, locked=True)
+                    self.project.save_task_description(folder, TaskDescription.model_validate(
+                        {**plan.model_dump(), "status": target, "blocked_reason": reason}), body)
                 else:
-                    self.project.save_task_description(folder, TaskDescription(status=target), "")
+                    self.project.save_task_description(folder, TaskDescription(status=target, blocked_reason=reason), "")
                 return
             if not plan:
                 plan = TaskDescription(status="auto")
@@ -203,7 +208,7 @@ class PlannerTasks:
         folder = self.project.task(change.id)
         if (self.project.task_ownership(folder)[0] != "task" or (folder / ".run.json").exists()
                 or (folder / "result.json").exists()
-                or not ((folder / GOAL).is_file() or (folder / DESCRIPTION).is_file() or (folder / TICKET).is_file())):
+                or not ((folder / GOAL).is_file() or (folder / DESCRIPTION).is_file() or self.project.ticket_file(folder).is_file())):
             raise ValueError("Only open coordinator tasks have editable descriptions")
         with self.project.checked(folder.relative_to(self.project.root) / ".state.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

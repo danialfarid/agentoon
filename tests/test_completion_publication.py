@@ -26,7 +26,7 @@ class CompletionPublicationTest(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name).resolve()
-        Workspace.initialize(self.root)
+        Workspace.initialize(self.root, legacy_tasks=True)
         self.task = self.root / "tasks" / "worker"
         self.task.mkdir()
         (self.task / "task.md").write_text("goal", encoding="utf-8")

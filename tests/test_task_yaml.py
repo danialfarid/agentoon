@@ -20,7 +20,7 @@ class TaskYamlTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
-        Workspace.initialize(self.root)
+        Workspace.initialize(self.root, legacy_tasks=True)
         self.project = Workspace(self.root)
 
     def legacy(self, name: str = "legacy") -> Path:

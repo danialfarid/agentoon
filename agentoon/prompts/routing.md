@@ -1,6 +1,3 @@
-Select the newest eligible exact ID from the supplied directory and use medium or higher reasoning effort. Prefer Terra high or Sonnet for precise work, Sol or Opus for coordination, and Astra or Fable for architecture and top-level goals. These are recommendations, not automatic routing or permission changes. Respect each model’s reported supported efforts.
-Choose a provider:ID and named effort from available[model] within allowed_models. Use a lowercase action slug and a few words for the title. Include size (XS, S, M, L or XL) and impact (1–5). Use one package for domain, reader or code. Use reader for excerpts and ops without packages for resources.
-{"children":[{"name":"filings-check-times","kind":"domain","packages":["miner/sec/filings"],"goal":"Compare acceptance evidence at the cutoff.","description":"Verify acceptance times","size":"S","impact":3,"model":"provider:ID","effort":"name"}]}
-Assign design and source inspection to the domain. Let it choose the coder and specify edits and checks.
-Use a listed sibling's exact @name as its package.
-For a related follow-up use only {"follow-up":"filings-check-times","goal":"question"}. Use a fresh name for new work or after many follow-ups.
+Use a short action slug, a concise description and an allowed provider:ID. Specify one package for domain, reader or code and none for ops. For a listed sibling project use its exact @name.
+{"children":[{"name":"filings-check-times","kind":"domain","packages":["miner/sec/filings"],"goal":"Check acceptance times against the cutoff.","description":"Verify acceptance times","model":"provider:ID"}]}
+For a related follow-up use only {"follow-up":"filings-check-times","goal":"question"}.

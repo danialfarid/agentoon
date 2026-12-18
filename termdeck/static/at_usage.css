@@ -1,0 +1,174 @@
+[data-agentoon-desktop] #main { container: at-usage-pane / inline-size; }
+[data-agentoon-desktop] #bottombar { overflow-x: auto; }
+.at-usage-short { display: none; }
+@container at-usage-pane (max-width: 640px) {
+  [data-agentoon-desktop] #bottombar {
+    gap: calc(2px * var(--ui-scale));
+    padding-left: max(calc(3px * var(--ui-scale)), env(safe-area-inset-left));
+    padding-right: max(calc(3px * var(--ui-scale)), env(safe-area-inset-right));
+  }
+  #bottombar > button { flex-shrink: 0; }
+  #bottombar :is(#status-name, #history-meta, #terminal-age, #lsp-status) {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #bottombar #terminal-age { padding-inline-start: 0; border-inline-start: 0; }
+  #bottombar #at-usage-meters { gap: calc(2px * var(--ui-scale)); }
+  #at-usage-meters #status-usage { padding-inline-start: calc(3px * var(--ui-scale)); }
+  #bottombar #at-task-usage { padding-inline: calc(2px * var(--ui-scale)); }
+  .at-usage-long { display: none; }
+  .at-usage-short { display: inline; }
+}
+#at-usage-meters {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(5px * var(--ui-scale));
+}
+#at-usage-meters:not(:has(> :not([hidden], .hidden))) { display: none; }
+#bottombar #at-task-usage {
+  color: var(--dim);
+  font: var(--ui-font-size) Menlo, monospace;
+  white-space: nowrap;
+}
+.at-usage-button {
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font: var(--ui-font-size)/1.3 system-ui, sans-serif;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.at-usage-button:hover { color: var(--text); border-color: var(--border); }
+.at-usage-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.at-usage-button:disabled { opacity: .55; cursor: default; }
+#bottombar #at-conversation-toggle { flex: none; padding: 0; }
+#bottombar #at-conversation-toggle .codicon { font-size: var(--bottom-font-size); }
+#bottombar #at-conversation-toggle.on {
+  color: var(--accent);
+  border-color: var(--active-border);
+  background: var(--active-bg);
+}
+#at-insights .at-usage-button .codicon { font-size: var(--bottom-font-size); }
+.at-conversation {
+  position: absolute;
+  z-index: 30;
+  inset: 0 0 auto;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  padding: 10px calc(12px + 1ch) 28px;
+  outline-offset: -2px;
+  background: var(--term-bg);
+  color: var(--term-text);
+  font: 400 var(--terminal-font-size)/1.48 "SF Mono", Menlo, monospace;
+  letter-spacing: -.2px;
+  overflow-wrap: anywhere;
+}
+.at-conversation:focus-visible { outline: 1px solid var(--active-border); }
+.at-conversation-feedback, .at-conversation-list time { color: var(--dim); }
+.at-conversation-list {
+  list-style: none;
+  max-width: 88ch;
+  margin: 0 auto;
+  padding: 0;
+}
+.at-conversation-list li {
+  --speaker: var(--term-text);
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  border-left: 2px solid color-mix(in srgb, var(--speaker) 36%, transparent);
+}
+.at-conversation-list li[data-kind="user"] {
+  --speaker: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.at-conversation-list li[data-kind="question"] {
+  --speaker: var(--term-yellow, var(--accent));
+  background: color-mix(in srgb, var(--speaker) 6%, transparent);
+}
+.at-conversation-list li[data-kind="request"] { --speaker: var(--term-blue); }
+.at-conversation-list li[data-kind="withdrawn"] { --speaker: var(--dim); }
+.at-conversation-list header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  color: var(--speaker);
+  margin-bottom: 6px;
+  font: 500 max(12px, calc(var(--terminal-font-size) - 1px))/1.45 system-ui, sans-serif;
+}
+.at-conversation-list time {
+  font-size: .9em;
+  font-variant-numeric: tabular-nums;
+}
+.at-conversation-list span { white-space: pre-wrap; }
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .at-conversation {
+    padding-right: max(3px, env(safe-area-inset-right));
+    padding-left: max(3px, env(safe-area-inset-left));
+  }
+  body.mobile-sidebar-collapsed.mobile-history-surface .at-conversation {
+    padding-top: calc(max(8px, env(safe-area-inset-top)) + 48px);
+  }
+  .at-conversation-list li { padding-left: 14px; margin-bottom: 10px; }
+}
+.at-usage-dialog [hidden] { display: none; }
+/* Same look as TermDeck's own modals (dialogs.js .td-modal). */
+.at-usage-dialog .at-usage-actions .at-usage-button {
+  min-width: 78px;
+  min-height: 29px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel2);
+  color: var(--text);
+  cursor: pointer;
+  font: var(--ui-font-size, 12px)/1.2 Menlo, monospace;
+}
+.at-usage-dialog .at-usage-actions .at-usage-button:hover { border-color: var(--active-border); }
+.at-usage-dialog .at-usage-actions .at-usage-button:disabled { opacity: .55; cursor: default; }
+.at-usage-dialog {
+  box-sizing: border-box;
+  width: min(42rem, calc(100vw - 36px));
+  max-width: 100%;
+  max-height: calc(100dvh - min(16vh, 150px) - 24px);
+  margin: min(16vh, 150px) auto auto;
+  padding: 15px;
+  gap: 10px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--active-border);
+  border-radius: 8px;
+  box-shadow: 0 18px 55px #0009;
+  overflow: hidden;
+  font: var(--at-text-size, var(--ui-font-size, 12px))/1.45 Menlo, monospace;
+}
+.at-usage-dialog[open] { display: flex; flex-direction: column; }
+.at-usage-dialog::backdrop { background: color-mix(in srgb, #000 50%, transparent); backdrop-filter: blur(2px); }
+.at-usage-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.at-usage-heading h2 { font: 700 calc(var(--ui-font-size, 12px) + 2px)/1.3 Menlo, monospace; }
+.at-usage-content h3 { font: 700 var(--ui-font-size, 12px)/1.3 Menlo, monospace; }
+.at-usage-actions { display: flex; justify-content: flex-end; align-items: center; gap: 7px; }
+.at-usage-confirm { margin-right: auto; color: var(--dim); }
+.at-usage-dialog .at-usage-actions .at-usage-button.danger { border-color: #c55454; background: #a73d3d; color: #fff; }
+.at-usage-heading h2, .at-usage-content h3, .at-usage-content p { margin: 0; }
+.at-usage-dialog label { display: flex; align-items: center; gap: 5px; }
+.at-usage-dialog label input { accent-color: var(--accent); }
+.at-usage-content { min-height: 0; overflow: auto; overflow-wrap: anywhere; }
+.at-usage-content > * + * { margin-top: 8px; }
+.at-usage-content ul { margin-bottom: 0; }
+.at-usage-muted { color: var(--dim); }
+.at-usage-metrics { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+.at-usage-metric { border: 1px solid var(--border); border-radius: 5px; padding: 6px; }
+.at-usage-metric dl {
+  display: grid;
+  grid-template-columns: minmax(min(7em, 45%), 1fr) minmax(0, 1.4fr);
+  gap: 3px 8px;
+  margin: 4px 0 0;
+}
+.at-usage-metric dt, .at-usage-metric dd { overflow-wrap: break-word; }
+.at-usage-metric dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

@@ -5,6 +5,7 @@ import json
 import re
 import shlex
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlencode
@@ -14,16 +15,18 @@ from pydantic import Field
 
 from agentoon.activity import Activity
 from agentoon.code_tools import CodeTools
+from agentoon.completion import Completion
 from agentoon.config import CONFIG, DESCRIPTION_LIMIT, Schema, Scope, Text
 from agentoon.deck import Deck
 from agentoon.digestion import Digester
+from agentoon.coordinator import Coordinator
 from agentoon.instructions import Instructions
 from agentoon.planner.board import BoardSnapshot, PlannerBoard
 from agentoon.planner_tasks import PlannerTasks
 from agentoon.project_map import ProjectMap
 from agentoon.task_description import DESCRIPTION, TICKET, CalendarDate, Size, TaskDescription
 from agentoon.work_tools import Question, WorkTools
-from agentoon.workspace import GOAL, TASK_NAME, Workspace
+from agentoon.workspace import GOAL, REQUESTER, REQUESTS, TASK_NAME, Workspace
 
 
 class BoardAction(Schema):
@@ -65,6 +68,7 @@ class Board:
         self.deck = Deck(project.root, termdeck_port)
         self.project.termdeck_port = self.deck.port
         self.pending_actions: set[tuple[Path, str]] = set()
+        self.relays = AsyncExitStack()
         self.registration_name = ""
         self.request_projects: dict[str, Path] | None = None
 
@@ -359,18 +363,22 @@ class Board:
             parent = self.project.task(action.parent)
             if self.task_kind(self.project, parent)[0] not in {"domain", "task"}:
                 raise ValueError("Choose a task or domain parent")
-            folder = self.project.checked(parent.relative_to(self.project.root) / action.name)
+            owner = self.project.task_owner(parent) if action.owner == "." else (
+                self.project.root if action.owner.startswith("@") else self.project.package(action.owner))
+            folder = self.project.checked(owner.relative_to(self.project.root) / REQUESTS / action.name)
         else:
             owner = self.project.root if action.owner.startswith("@") else self.project.package(action.owner)
             if not self.project.domain_marker(owner):
                 raise ValueError("Select a registered domain")
-            folder = self.project.checked(owner.relative_to(self.project.root) / "tasks" / action.name)
+            folder = self.project.checked(owner.relative_to(self.project.root) / REQUESTS / action.name)
         fields = {key: getattr(action, key) for key in ("points", "impact", "priority", "size", "eta_date")
                   if key in action.model_fields_set}
         plan = TaskDescription.model_validate({"status": action.status, **fields})
         packages = [action.owner] if action.owner != "." and (action.parent or action.owner.startswith("@")) else None
         self.project.create_scope(folder, Scope(kind="task", packages=packages, description=action.description),
                                   action.goal, plan=plan, manual_board_task=True)
+        if action.parent:
+            self.project.save(folder / REQUESTER, action.parent)
         return folder
 
     async def start(self, folder: Path, action: BoardAction) -> dict[str, str]:
@@ -393,21 +401,21 @@ class Board:
         project = self.registration_name or (await self.deck.request("projects", {"root": str(self.project.root)}))["name"]
         title = self.project.description(folder) or folder.name
         tools = CodeTools(self.project.root, self.project.config.tools, False, False, operations_only=True)
+        tools.add_role_integrations("task")
         tools.add_operations(self.project.root, name, False)
         tools.servers["agentoon_ops"]["args"].append("--interactive")
-        prompt = Instructions.read("coordinate", task=title, folder=folder.relative_to(self.project.root), name=name)
         if desc_only:
             self.prepare_launch(self.project, folder)
-        context = self.project.context(folder)
-        goal = context.goal
-        directory = await asyncio.to_thread(self.project.directory, folder, paths=False)
-        request = Instructions.join(prompt, Instructions.read("routing"), context.project_knowledge, context.knowledge,
-                                    context.memory, json.dumps(directory, ensure_ascii=False, separators=(",", ":")), goal)
+        goal = self.project.context(folder, include_ticket_requirements=False).goal
+        plan, body = self.project.task_description(folder)
+        request = Instructions.join(goal, plan.sections(body)[1] if plan else "")
+        permission = "workspace-write" if route.provider == "codex" else "accept-edits"
+        proxy = await Coordinator.external(self.project, folder, route.provider, self.relays, permission)
         session = await self.deck.request("sessions", {
             "project": project, "worktree_id": "root", "cwd": str(self.project.root), "title": title,
             "description": goal, "model": route.provider, "model_name": route.name + " " + route.effort,
-            "additional_args": shlex.join(tools.arguments(route.provider)),
-            "permission": "workspace-write" if route.provider == "codex" else "accept-edits",
+            "additional_args": shlex.join([*tools.arguments(route.provider), *proxy]),
+            "permission": permission,
         })
         sid = session["session_id"]
         self.project.save(link, json.dumps({"session_id": sid}))
@@ -426,23 +434,35 @@ class Board:
             raise RuntimeError("Check delivery in the terminal before retrying")
 
     async def answer(self, task: Path, action: BoardAction) -> None:
-        question = Question.load(self.project, task)
-        if not action.answer or not question or question.token != action.token or question.answer or question.sending:
-            raise ValueError("Question changed or already answered. Refresh the board.")
-        if ProjectMap(self.project).pending_session(task):
-            question.answer = action.answer
-            question.save(task)
-            return
-        link = task / ".coordinator.json"
-        if not link.is_file():
-            raise ValueError("Waiting for the worker to connect")
-        sid = json.loads(self.project.read(link))["session_id"]
+        with Completion.question_guard(self.project, task):
+            question = self.legacy_question(task, action)
+            if ProjectMap(self.project).pending_session(task):
+                question.answer = action.answer
+                question.save(task)
+                return
+            link = task / ".coordinator.json"
+            if not link.is_file():
+                raise ValueError("Waiting for the worker to connect")
+            sid = json.loads(self.project.read(link))["session_id"]
         if sid not in (await self.terminals())["links"]:
             raise ValueError("Coordinator is offline")
-        question.sending = True
-        question.save(task)
+        with Completion.question_guard(self.project, task):
+            question = self.legacy_question(task, action)
+            question.sending = True
+            question.save(task)
         await self.send(sid, f"User answer to {question.question}\n{action.answer}")
-        (task / Question.filename).unlink()
+        with Completion.question_guard(self.project, task):
+            current = Question.load(self.project, task)
+            if current and current.number is None and current.token == question.token:
+                (task / Question.filename).unlink()
+
+    def legacy_question(self, task: Path, action: BoardAction) -> Question:
+        question = Question.load(self.project, task)
+        if question and question.number is not None:
+            raise ValueError("Answer numbered questions in the Agentoon desktop Questions inbox.")
+        if not action.answer or not question or question.token != action.token or question.answer or question.sending:
+            raise ValueError("Question changed or already answered. Refresh the board.")
+        return question
 
     async def act(self, request: web.Request) -> web.Response:
         action = BoardAction.model_validate(await request.json())
@@ -519,6 +539,7 @@ class Board:
                 selected.registration_name = choices[0]
                 selected.request_projects = projects
                 selected.pending_actions = self.pending_actions
+                selected.relays = self.relays
                 request["board_source"] = selected
                 if request.path != "/api/items":
                     handler = {"/act": selected.act, "/settings": selected.settings,
@@ -535,8 +556,12 @@ class Board:
             f"frame-src {self.deck.url}; frame-ancestors 'none'; base-uri 'none'")
         return response
 
+    async def close_relays(self, app: web.Application) -> None:
+        await self.relays.aclose()
+
     def serve(self, port: int) -> None:
         app = web.Application(middlewares=[self.guard], client_max_size=128 * 1024)
+        app.on_cleanup.append(self.close_relays)
         for path in ("/board.css", "/board.js", "/chat.css", "/chat.js"):
             app.router.add_get(path, self.asset)
         app.router.add_get("/settings", self.settings)

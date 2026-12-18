@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agentoon.status_log import Milestone, StatusLog
 from agentoon.workspace import Workspace
 
 
@@ -41,13 +42,15 @@ class Activity:
         except (OSError, ValueError, UnicodeError):
             return {}
 
-    def updates(self) -> list[dict[str, str]]:
-        record = self.read()
+    def updates(self) -> list[Milestone]:
+        return self.legacy_updates(self.read())[:3]
+
+    def legacy_updates(self, record: dict[str, Any]) -> list[Milestone]:
         raw = record.get("updates")
         if isinstance(raw, list):
             return [{"text": item["text"], "at": item["at"]} for item in raw
                     if isinstance(item, dict) and isinstance(item.get("text"), str)
-                    and self.meaningful(item["text"]) and isinstance(item.get("at"), str)][:3]
+                    and self.meaningful(item["text"]) and isinstance(item.get("at"), str)]
         try:
             path = self.path(".progress")
             text = path.read_text(encoding="utf-8").strip()
@@ -57,19 +60,29 @@ class Activity:
             pass
         return []
 
-    def milestone(self, text: str, seconds: float) -> None:
+    def history(self, log: StatusLog) -> list[Milestone]:
+        entries = self.legacy_updates(self.read()) + log.entries()
+        return log.merge([entry for entry in entries if self.meaningful(entry["text"])])
+
+    def milestone(self, text: str, seconds: float, log: StatusLog | None = None) -> None:
         if not self.meaningful(text):
             return
         lockpath = self.path(self.lockname)
         descriptor = os.open(lockpath, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            path = self.path(self.filename)
             record = self.read()
-            updates = self.updates()
-            entry = {"text": text, "at": self.timestamp(seconds)}
+            updates = self.legacy_updates(record)
+            entry: Milestone = {"text": text, "at": self.timestamp(seconds)}
+            if log is not None:
+                entry["at"] = datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="microseconds")
+                backfill = log.merge(updates) if not record.get(log.backfill_flag) else []
+                log.append([*reversed(backfill), entry])
+                record[log.backfill_flag] = True
             updates.insert(0, entry)
             record["updates"] = updates[:3]
-            Workspace.save(self.path(self.filename), json.dumps(record))
+            Workspace.save(path, json.dumps(record))
 
     def preserve_legacy(self) -> None:
         descriptor = os.open(self.path(self.lockname), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)

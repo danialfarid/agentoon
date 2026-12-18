@@ -1,1 +1,1 @@
-Return JSON only. For a final result use {"answer":"Outcome, evidence, checks and blockers"}. Optional memory is a string.
+Return the completed result as JSON only, using {"answer":"result"}.

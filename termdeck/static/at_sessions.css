@@ -1,0 +1,79 @@
+[data-agentoon-desktop] #history-area[data-at-writable="false"] #history-composer,
+[data-agentoon-desktop] #history-area[data-at-live="false"] #history-queued,
+[data-agentoon-desktop] #history-area[data-at-live="false"] #history-model {
+  display: none;
+}
+
+.at-session-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  padding: .35rem .65rem;
+}
+
+.at-session-notice[hidden] { display: none; }
+
+.at-session-menu {
+  display: grid;
+  gap: .15rem;
+}
+
+.at-session-menu button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+
+[data-agentoon-desktop] #restart-modal [data-at-protected] { display: none; }
+
+[data-agentoon-desktop] .at-launch-picker {
+  display: flex;
+  align-items: baseline;
+  justify-content: end;
+  flex-wrap: wrap;
+  gap: .2rem .4rem;
+  min-width: 0;
+  padding: 2px 0 0;
+  color: var(--dim);
+  font: calc(var(--ui-font-size) - 1px)/1.2 Menlo, monospace;
+}
+
+[data-agentoon-desktop] .at-launch-picker[hidden] { display: none; }
+
+[data-agentoon-desktop] .at-launch-picker select {
+  max-width: min(14rem, 100%);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px;
+  background: var(--panel);
+  color: inherit;
+  font: inherit;
+}
+
+[data-agentoon-desktop] .at-launch-picker select:hover,
+[data-agentoon-desktop] .at-launch-picker select:focus-visible {
+  border-color: var(--active-border);
+  color: var(--text);
+}
+
+[data-agentoon-desktop] #history-area[data-at-legacy="true"] :is(#history-stop, #history-escape, #history-model) {
+  display: none;
+}
+
+[data-agentoon-desktop] #history-head-actions {
+  margin-left: auto;
+}
+
+[data-agentoon-desktop] #history-prompt-footer { color: var(--dim); font: calc(var(--ui-font-size) - 1px)/1.2 Menlo, monospace; }
+[data-agentoon-desktop] #history-prompt-footer #history-prompt-help { display: contents; }
+[data-agentoon-desktop] #history-prompt-footer #history-prompt-history-btn { order: 0; }
+[data-agentoon-desktop] #history-prompt-footer :is(.at-launch-picker, #history-model) { order: 1; }
+[data-agentoon-desktop] #history-prompt-footer #history-prompt-help-text { order: 2; line-height: 19px; }
+[data-agentoon-desktop] #history-prompt-footer #history-model { margin-left: 0; max-width: none; }
+[data-agentoon-desktop] #history-prompt-footer .at-launch-picker { flex-wrap: nowrap; padding: 0; gap: .4rem; font: inherit; color: var(--dim); }
+[data-agentoon-desktop] #history-prompt-footer .at-launch-picker select { min-height: 0; padding: 1px 2px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: inherit; font: inherit; }
+[data-agentoon-desktop] #history-prompt-footer .at-launch-picker select:hover,
+[data-agentoon-desktop] #history-prompt-footer .at-launch-picker select:focus-visible { border-color: var(--active-border); color: var(--text); }
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  [data-agentoon-desktop] #history-prompt-footer:has(.at-launch-picker:not([hidden])) { display: flex; }
+  [data-agentoon-desktop] #history-prompt-footer .at-launch-picker { flex-wrap: wrap; justify-content: start; }
+  [data-agentoon-desktop] #history-prompt-footer:has(.at-launch-picker:not([hidden])) #history-prompt-help { display: none; }
+}

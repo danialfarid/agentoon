@@ -1,1 +1,1 @@
-Alternatively call submit_plan with children for up to $limit independent assignments. A domain can assign its own coder for read-only investigation or, with write access, implementation. Use the example as tool arguments.
+Call submit_plan with up to $limit independent children for delegation. Only a writable domain may request edits from its coder. Stop after successful submission.
