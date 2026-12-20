@@ -49,22 +49,4 @@ jobs:
 
   test-homebrew:
     needs: formula
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: formula
-          path: formula
-      - name: Install and test the generated formula before modifying the tap
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          brew tap-new --no-git agentoon-ci/local
-          cp formula/agentoon.rb "$(brew --repository agentoon-ci/local)/Formula/agentoon.rb"
-          brew install agentoon-ci/local/agentoon
-          brew test agentoon-ci/local/agentoon
-          agentoon --help
+    uses: ./.github/workflows/test-homebrew.yml

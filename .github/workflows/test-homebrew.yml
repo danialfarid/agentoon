@@ -1,0 +1,51 @@
+name: Verify macOS distribution
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  test-homebrew:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: formula
+          path: formula
+      - name: Install and test the generated formula on Apple Silicon
+        if: matrix.os == 'macos-15'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew tap-new --no-git agentoon-ci/local
+          cp formula/agentoon.rb "$(brew --repository agentoon-ci/local)/Formula/agentoon.rb"
+          brew install agentoon-ci/local/agentoon
+          brew test agentoon-ci/local/agentoon
+          agentoon --help
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        if: matrix.os == 'macos-15-intel'
+        with:
+          python-version: '3.13'
+      - name: Install and test the pinned wheels on Intel macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          python - <<'PYTHON'
+          from pathlib import Path
+          import platform, re
+          assert platform.machine() == "x86_64"
+          formula = Path("formula/agentoon.rb").read_text()
+          common, architectures = formula.split("  on_arm do")
+          _, intel = architectures.split("  on_intel do")
+          resources = common + intel
+          wheels = re.findall(r'url "(https://[^"]+[.]whl)"\s+sha256 "([0-9a-f]{64})"', resources)
+          assert len(wheels) == resources.count("resource \"") and wheels
+          Path("intel.txt").write_text("".join(f"{url} --hash=sha256:{digest}\n" for url, digest in wheels))
+          PYTHON
+          python -m venv "$RUNNER_TEMP/agentoon-intel"
+          source "$RUNNER_TEMP/agentoon-intel/bin/activate"
+          python -m pip install --no-index --require-hashes -r intel.txt
+          python -m pip check
+          agentoon --version
+          agentoon desktop --help
