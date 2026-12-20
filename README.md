@@ -12,27 +12,29 @@ Agentoon is a local desktop for working with Codex and Claude Code across a proj
 
 Agentoon supports macOS and Linux with Python 3.11 or newer. You'll need the Codex or Claude Code CLI and an authenticated provider account to run model requests.
 
-### From source today
+### Published packages
 
-From an Agentoon checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, run the following.
-
-```sh
-uv tool install --editable .
-```
-
-Install the desktop's external dependencies (`dtach`, a login shell, `lsof` and `ps`). Ripgrep is recommended for file search. See the [installation guide](docs/installation.md) for platform-specific instructions.
-
-### First release
-
-These are the planned installation commands when the first release is available. Choose one.
+Install [Agentoon from PyPI](https://pypi.org/project/agentoon/) with [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```sh
-uv tool install agentoon                 # PyPI, macOS or Linux
-npm install -g agentoon                  # Node.js 18+ and uv
-brew install danialfarid/tap/agentoon     # macOS
+uv tool install agentoon
 ```
 
-See the [installation guide](docs/installation.md) for requirements, starting the desktop at login, upgrades and migration.
+Install the desktop dependencies (`dtach`, a login shell, `lsof` and `ps`). Ripgrep is recommended for file search.
+
+On Apple Silicon with macOS 15 or newer, Homebrew installs the desktop dependencies for you. Use uv on Intel Macs.
+
+```sh
+brew install danialfarid/tap/agentoon
+```
+
+As a Node.js 18+ alternative, install the 0.1.0 launcher from GitHub. It uses `uv` to run the matching PyPI release.
+
+```sh
+npm install -g https://github.com/danialfarid/agentoon/releases/download/v0.1.0/agentoon-0.1.0.tgz
+```
+
+See the [installation guide](docs/installation.md) for platform requirements, editable source installs, startup at login, upgrades and migration.
 
 ## Quick start
 

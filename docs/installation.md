@@ -1,6 +1,6 @@
 # Install and run Agentoon
 
-The source checkout is usable today. Installation through PyPI, npm and Homebrew is planned for the first release.
+Get [Agentoon on PyPI](https://pypi.org/project/agentoon/) or download a [GitHub release](https://github.com/danialfarid/agentoon/releases).
 
 ## Requirements
 
@@ -12,7 +12,7 @@ The source checkout is usable today. Installation through PyPI, npm and Homebrew
 | File search | Ripgrep (`rg`), recommended |
 | Model access | An installed and authenticated Codex CLI, Claude Code CLI, or both |
 | uv installation | [uv](https://docs.astral.sh/uv/getting-started/installation/) |
-| npm installation (first release) | Node.js 18+ and uv |
+| npm installation | Node.js 18+ and uv |
 
 Agentoon includes the terminal and file browser runtime in its Python package. A separate TermDeck installation is unnecessary for the Agentoon desktop.
 
@@ -34,7 +34,7 @@ npm install -g @anthropic-ai/claude-code
 
 Follow the sign-in flow for the provider CLI. You can install only the provider you use. Agentoon can create requests and preview their context without either provider.
 
-## Install from source today
+## Install from source
 
 With uv installed, open the source checkout or clone it.
 
@@ -48,9 +48,9 @@ agentoon --help
 
 This makes the `agentoon` command available via uv's isolated tool environment. An editable install uses the checkout's code. Keep the checkout in place, and restart the desktop after updating Python code. Use `uv tool update-shell` if uv's tools directory is missing from your PATH, then open a new shell.
 
-## First-release installation methods
+## Package installation
 
-Use one of these commands after the first release is published.
+Choose a single installation method to keep the `agentoon` command and updates in the same environment.
 
 ### PyPI with uv (macOS and Linux)
 
@@ -63,12 +63,14 @@ The Python distribution and CLI are both named `agentoon`. uv uses an isolated t
 ### npm (macOS and Linux)
 
 ```sh
-npm install -g agentoon
+npm install -g https://github.com/danialfarid/agentoon/releases/download/v0.1.0/agentoon-0.1.0.tgz
 ```
 
-The npm package requires Node.js 18 or later and uv. Its `agentoon` command invokes the matching Agentoon Python package version in a uv environment. Install and authenticate the provider CLIs and ensure the external desktop dependencies are available. To upgrade, use `npm update -g agentoon`.
+The npm package requires Node.js 18 or later and uv. Its `agentoon` command invokes the matching Agentoon Python package version in a uv environment. Install and authenticate the provider CLIs and ensure the external desktop dependencies are available. To upgrade the GitHub launcher, install the tarball from the new release. The npm registry listing is pending.
 
-### Homebrew (macOS)
+### Homebrew (Apple Silicon, macOS 15 or newer)
+
+On Intel Macs, use uv. [Homebrew has stopped building new Intel macOS bottles](https://docs.brew.sh/Support-Tiers), so dependencies may otherwise build from source.
 
 ```sh
 brew install danialfarid/tap/agentoon
