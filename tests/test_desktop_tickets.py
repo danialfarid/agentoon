@@ -171,6 +171,25 @@ class DesktopTicketsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((child / "result.json").exists())
         self.manager.stop_session.assert_not_awaited()
 
+    async def test_done_preview_names_open_children_deepest_first(self) -> None:
+        self.manager.stop_session = AsyncMock(side_effect=AssertionError("A preview never stops an agent"))
+        root = self.seed("tasks/root")
+        self.seed("tasks/root/child")
+        self.seed("tasks/root/child/grand", role="code")
+        self.seed("tasks/root/finished", status="done")
+        self.seed("tasks/root/finished/inside")
+        self.seed("tasks/sibling")
+        preview = await self.preview_done("root")
+        self.assertEqual([child["id"] for child in preview["children"]], ["root/child/grand", "root/child"])
+        self.assertEqual(preview["children"][1]["title"], "child original")
+        self.assertEqual((await self.preview_done("root/child/grand"))["children"], [])
+        for child in preview["children"]:
+            self.assertEqual((await self.confirm_done(await self.preview_done(child["id"]))).status_code, 200)
+        self.assertEqual((await self.confirm_done(await self.preview_done("root"))).status_code, 200)
+        self.assertEqual(self.project.task_description(root)[0].status, "done")
+        self.assertEqual((await self.client.post(self.preview, json={"id": "root"})).status_code, 409)
+        self.manager.stop_session.assert_not_awaited()
+
     async def test_done_stops_only_verified_owned_branch_and_preserves_evidence(self) -> None:
         root = self.seed("tasks/root")
         worker = self.seed("tasks/root/worker", role="code")
@@ -455,6 +474,37 @@ class DesktopTicketsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Activity(plan).read()["sample"]["session"], "current-plan")
         self.assertTrue(rows["plan/run"]["is_live"])
         self.assertEqual(rows["plan/run"]["agent_terminal"], "worker-terminal")
+
+    async def test_session_owners_map_current_earlier_and_worker_sessions_to_their_request(self) -> None:
+        from agentoon.desktop.sessions import Binding, Bindings, Generation
+
+        plan = self.seed("tasks/plan")
+        worker = self.seed("tasks/plan/run", role="code")
+        (worker / ".termdeck.json").write_text('{"session_id":"worker-terminal"}', encoding="utf-8")
+        self.terminal("worker-terminal", self.slug)
+        path = self.bind(plan, self.terminal("current-plan", self.slug))
+        binding = Binding.model_validate_json(path.read_bytes())
+        earlier = Generation(session_id="earlier-plan", agent_session_id="agent-earlier-plan",
+                             route=Route(provider="claude", name="fixture-model", effort="high"),
+                             created_at_est="2026-12-15T09:00:00", bootstrap_since="")
+        Bindings.atomic_write(path, binding.model_copy(update={"retired": [earlier]}).model_dump_json())
+        elsewhere = self.seed("tasks/elsewhere", root=self.other)
+        from agentoon.desktop.sessions import Ticket
+        other = Workspace(self.other, termdeck_port=8550)
+        ticket = Ticket(other, self.other.name, "elsewhere", elsewhere, "task", True, True, (self.other,))
+        Bindings.write(ticket, Binding(root=str(self.other), project=self.other.name, id="elsewhere", current=earlier.model_copy(
+            update={"session_id": "other-project", "agent_session_id": "agent-other-project"})))
+        self.server.desktop_mode = True
+
+        result = await self.client.get(f"/api/at/tickets/sessions?project={self.slug}")
+
+        self.assertEqual(result.status_code, 200, result.text)
+        owners = result.json()["owners"]
+        self.assertEqual({key: owners.get(key) for key in (
+            "current-plan", "codex:agent-current-plan", "earlier-plan", "claude:agent-earlier-plan", "worker-terminal")}, {
+            "current-plan": "plan", "codex:agent-current-plan": "plan", "earlier-plan": "plan",
+            "claude:agent-earlier-plan": "plan", "worker-terminal": "plan/run"})
+        self.assertFalse({"other-project", "claude:agent-other-project"} & owners.keys())
 
     async def test_invalid_binding_does_not_hide_other_tickets_or_use_old_session(self) -> None:
         broken = self.seed("tasks/broken")

@@ -6,17 +6,28 @@ from agentoon.permission_prompt import PermissionPrompt
 
 
 class PromptFilter:
+    SKILLS = "The following skills are available for use with the Skill tool:\n\n"
+
     def __init__(self, settings: Prompt | None, *, tool_free: bool = False, permission: str | None = None) -> None:
         self.permission = permission
         self.exclude = set(settings.exclude if settings else ())
         self.skip_tools = tool_free and "coordinator_tools" in self.exclude
         self.removed: set[str] = set()
+        self.hidden_namespaces: dict[str, str] = {}
+        self.hidden_functions: dict[str, str] = {"list_agent_models": "delegation"} if "delegation" in self.exclude else {}
+
+    def use_request_tools(self, role: str) -> None:
+        self.hidden_namespaces["message_user"] = "native_messaging"
+        self.hidden_functions["request_user_input_async"] = "native_messaging"
+        self.hidden_functions["send_message_to_user_async"] = "native_messaging"
+        if role != "browser":
+            self.hidden_namespaces["mcp__cua_repl"] = "browser"
 
     def apply(self, provider: Provider, data: dict[str, Any]) -> list[str]:
         self.removed.clear()
         if provider == "codex":
             self.codex(data)
-        elif self.exclude:
+        else:
             self.claude(data)
         return sorted(self.removed)
 
@@ -85,17 +96,23 @@ class PromptFilter:
                 items.remove(item)
                 self.removed.add("coordinator_tools")
                 continue
-            if item.get("type") == "additional_tools" and "delegation" in self.exclude:
+            if item.get("type") == "additional_tools" and (self.hidden_functions or self.hidden_namespaces):
                 tools = item["tools"]
                 for tool in tools.copy():
-                    if tool.get("type") == "namespace" and tool.get("name") == "collaboration":
+                    name = tool.get("name")
+                    if tool.get("type") == "namespace" and name == "collaboration" and "delegation" in self.exclude:
                         tools.remove(tool)
                         self.removed.add("delegation")
-                    elif tool.get("name") == "functions" and isinstance(tool.get("tools"), list):
+                    elif name in self.hidden_namespaces:
+                        tools.remove(tool)
+                        self.removed.add(self.hidden_namespaces[name])
+                    elif name == "functions" and isinstance(tool.get("tools"), list) and tool["tools"]:
                         for child in tool["tools"].copy():
-                            if child.get("name") == "list_agent_models":
+                            if reason := self.hidden_functions.get(child.get("name", "")):
                                 tool["tools"].remove(child)
-                                self.removed.add("delegation")
+                                self.removed.add(reason)
+                        if not tool["tools"]:
+                            tools.remove(tool)
                 if not tools:
                     items.remove(item)
             if item.get("type") != "message" or not isinstance(item.get("content"), list):
@@ -105,10 +122,22 @@ class PromptFilter:
                 if block.get("type") != "input_text":
                     continue
                 text = block["text"]
-                if (self.skip_tools and text.startswith("<tools>\nDeferred tool namespaces:")
-                        and text.rstrip().endswith("</tools>")):
-                    blocks.remove(block)
-                    self.removed.add("coordinator_tools")
+                if text.startswith("<tools>\nDeferred tool namespaces:") and text.rstrip().endswith("</tools>"):
+                    if self.skip_tools:
+                        blocks.remove(block)
+                        self.removed.add("coordinator_tools")
+                    elif self.hidden_namespaces:
+                        lines = text.splitlines(keepends=True)
+                        for line in lines[2:-1]:
+                            name = line.strip().removeprefix("- ").partition(":")[0]
+                            if name in self.hidden_namespaces:
+                                lines.remove(line)
+                                self.removed.add(self.hidden_namespaces[name])
+                        if len(lines) == 3:
+                            blocks.remove(block)
+                        else:
+                            block["text"] = "".join(lines)
+                    continue
                 if ("skills" in self.exclude and text.startswith("<skills_instructions>")
                         and text.rstrip().endswith("</skills_instructions>")):
                     blocks.remove(block)
@@ -143,9 +172,40 @@ class PromptFilter:
                 block["text"] = "\n".join([start.rstrip(), *roots, "</permissions instructions>"])
                 self.removed.add("command_history")
 
+    def compact_skills(self, messages: list[dict[str, Any]]) -> None:
+        # Claude Code lists every installed skill with its whole description. Agents keep the names with one
+        # short line each and load a skill through the Skill tool when the task calls for it.
+        def compact(text: str) -> str:
+            head, marker, rest = text.partition(self.SKILLS)
+            listing, gap, tail = rest.partition("\n\n")
+            entries = re.split(r"\n(?=- )", listing)
+            if not marker or not all(entry.startswith("- ") for entry in entries):
+                return text
+            lines = []
+            for entry in entries:
+                name, _, description = entry[2:].partition(": ")
+                short = re.split(r"(?<=[.!?])\s+(?=[A-Z])|\n| — ", description.strip(), maxsplit=1)[0]
+                if len(short) > 90:
+                    short = short[:90].rsplit(" ", 1)[0] + "…"
+                lines.append(f"- {name}: {short}" if short else f"- {name}")
+            self.removed.add("skill_descriptions")
+            return head + marker + "\n".join(lines) + gap + tail
+
+        # The listing is a text block in the request that carries it first and a plain string in later ones.
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                message["content"] = compact(content)
+            for block in content if isinstance(content, list) else ():
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    block["text"] = compact(block["text"])
+
     def claude(self, data: dict[str, Any]) -> None:
         messages = data.get("messages")
-        if "git_status" not in self.exclude or not messages or messages[0].get("role") != "user":
+        if not messages:
+            return
+        self.compact_skills(messages)
+        if "git_status" not in self.exclude or messages[0].get("role") != "user":
             return
         blocks = messages[0].get("content")
         if not isinstance(blocks, list):
@@ -154,7 +214,13 @@ class PromptFilter:
             text = block.get("text", "").strip()
             if block.get("type") != "text" or not text.startswith("<system-reminder>"):
                 break
-            if "\n# gitStatus\n" in text and text.endswith("</system-reminder>") and text.count("\n# ") == 1:
-                blocks.pop(index)
+            head, marker, tail = text.partition("\n# gitStatus\n")
+            if marker and text.endswith("</system-reminder>"):
+                later = tail.find("\n# ")
+                kept = head + (tail[later:] if later >= 0 else "\n</system-reminder>")
+                if "\n# " in kept:
+                    block["text"] = kept
+                else:
+                    blocks.pop(index)
                 self.removed.add("git_status")
                 break

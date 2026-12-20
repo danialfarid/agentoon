@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from agentoon.config import CONFIG
+from agentoon.config import CONFIG, SETTINGS
 from agentoon.desktop.settings import install, project_settings_dir
 from agentoon.workspace import Workspace
 
@@ -207,7 +207,7 @@ class DesktopSettingsTest(unittest.TestCase):
         token = self.choose(root)
         self.call("project", token=token, project="two", initialize=True, code=409)
         self.assertEqual(self.call("project", token=token, initialize=True)["name"], "sample-3")
-        self.assertTrue((root / CONFIG).is_file())
+        self.assertTrue((root / SETTINGS).is_file())
         self.assertEqual((root / "knowledge.md").read_text(), "preserve")
         self.call("project", token=token, initialize=True, code=409)
         self.registry.add_project.assert_called_once_with(root)

@@ -54,7 +54,7 @@ PROVIDERS = frozenset({"codex", "claude"})
 
 class Transition(Schema):
     id: TaskId
-    action: Literal["play", "restart", "renew", "resume", "adopt"]
+    action: Literal["play", "restart", "renew", "fork", "resume", "adopt"]
     first_message: Annotated[str, StringConstraints(max_length=TermdeckConfig.DRAFT_MAX_CHARS, strip_whitespace=False)] = ""
     expected_session_id: NativeId | None
     key: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
@@ -86,6 +86,7 @@ class Binding(Schema):
     project: str
     id: str
     current: Generation
+    previous_requests: list[str] = Field(default_factory=list)
     retired: list[Generation] = Field(default_factory=list)
 
 
@@ -109,7 +110,7 @@ class Ticket:
             folder = ws.task(id)
             if ws.task_name(folder) != id:
                 raise ValueError("Use the full canonical task ID")
-            if not folder.is_dir():
+            if not ws.record(folder) and not folder.is_dir():
                 raise HTTPException(404, "Task not found")
             kind, planned = Board.task_kind(ws, folder)
             role, packages = ws.task_ownership(folder)
@@ -130,9 +131,9 @@ class Ticket:
     def busy(self) -> bool:
         if ProjectMap.running(self.folder) or ProjectMap.archiving(self.workspace.top_task(self.folder)):
             return True
-        if os.path.lexists(self.folder / Question.filename):
+        if os.path.lexists(self.workspace.runtime(self.folder) / Question.filename):
             return True
-        return any(self.lock_held(self.folder / name) for name in (".chat.lock", ".state.lock", ".question.lock"))
+        return any(self.lock_held(self.workspace.runtime(self.folder) / name) for name in (".chat.lock", ".state.lock", ".question.lock"))
 
     @staticmethod
     def lock_held(path: Path) -> bool:
@@ -503,10 +504,10 @@ class ReceiptOwnership:
             raise HTTPException(409, "Managed receipt changed while resolving the task")
         return active, accepted
 
-    def other_tickets(self) -> Iterator[tuple[Path, list[str]]]:
+    def all_tickets(self) -> Iterator[tuple[Path, list[str]]]:
         workspace = self.ticket.workspace
         for folder, files in workspace.folders():
-            if folder == self.ticket.folder or not {GOAL, TICKET, DESCRIPTION}.intersection(files):
+            if not {GOAL, TICKET, DESCRIPTION}.intersection(files):
                 continue
             try:
                 if workspace.task(workspace.task_name(folder)) != folder:
@@ -514,6 +515,11 @@ class ReceiptOwnership:
             except ValueError:
                 continue
             yield folder, files
+
+    def other_tickets(self) -> Iterator[tuple[Path, list[str]]]:
+        for folder, files in self.all_tickets():
+            if folder != self.ticket.folder:
+                yield folder, files
 
     def other_receipts(self) -> Iterator[WorkerReceipt]:
         for folder, files in self.other_tickets():
@@ -1201,10 +1207,7 @@ class CoordinatorSettings:
         tools.add_role_integrations(ticket.role)
         tools.add_operations(ws.root, ticket.id, ticket.role == "ops" and writable)
         tools.servers["agentoon_ops"]["args"].append("--interactive")
-        args = tools.arguments(provider)
-        if ticket.role == "reader":
-            args.extend(["--disable", "shell_tool"] if provider == "codex" else ["--strict-mcp-config", "--tools", ""])
-        return args
+        return tools.arguments(provider)
 
     @classmethod
     def read(cls, ticket: Ticket, entry: HistoryEntry, record: Record) -> CoordinatorSettings:
@@ -1214,7 +1217,20 @@ class CoordinatorSettings:
         if not parts or parts.pop(0) != agent.executable:
             raise ValueError("The coordinator command is not a known provider launch")
         Coordinator.strip_external_arguments(entry.provider, parts)
+        if ticket.role == "reader":
+            CodeTools.strip_legacy_reader_options(parts, entry.provider)
         operations_args = cls.operations_args(ticket, entry.provider, "--write" in Coordinator.task_args(parts))
+        if entry.provider == "codex":
+            approval = 'mcp_servers.agentoon_ops.tools.{}.approval_mode="approve"'
+            for old, current in ((("respond", "cancel_request"), ("ask", "final_answer", "answer_question", "cancel_question")),
+                                 (("respond", "cancel_question"), ("final_answer", "answer_question", "cancel_question"))):
+                previous = [arg for name in old for arg in ("-c", approval.format(name))]
+                if previous[1] not in parts:
+                    break
+                index = parts.index(previous[1]) - 1
+                if parts[index:index + len(previous)] == previous:
+                    parts[index:index + len(previous)] = [arg for name in current for arg in ("-c", approval.format(name))]
+                    break
         operations = False
         if operations_args:
             count = len(operations_args)
@@ -1287,6 +1303,7 @@ class SessionRoutes:
         self.bridge: StandaloneBridge = StandaloneBridge(standalone_transport)
         self.relays = AsyncExitStack()
         self.mutating: set[tuple[str, str]] = set()
+        self.stopping_trees: set[tuple[str, str]] = set()
         self.entry_secret: bytes = secrets.token_bytes(32)
         self.bootstrapped: dict[str, str] = {}
 
@@ -1297,6 +1314,7 @@ class SessionRoutes:
 
     def history_entry(self, ticket: Ticket, entry: HistoryEntry) -> Record:
         return {"key": self.entry_key(ticket, entry), "title": entry.title, "provider": entry.provider,
+                "agent_session_id": entry.agent_session_id,
                 "closed_at_est": entry.closed_at_est, "pollable": entry.pollable, "legacy": entry.legacy}
 
     def lifecycle_token(self, ticket: Ticket, entry: HistoryEntry, record: Record, retired: bool) -> str:
@@ -1372,6 +1390,7 @@ class SessionRoutes:
                 "restart_reason": restart, "restart_warning": restart_warning, "renew_reason": renew,
                 "closed": bool(entry and entry.closed_at_est), "fixed_settings": bool(entry and entry.closed_at_est and entry.legacy),
                 "effects_disabled": settings.effects_disabled if settings else False,
+                "permission": settings.permission if settings else None,
                 "retirement_pending": view.retirement_pending}
 
     def response(self, ticket: Ticket, view: Snapshot) -> Record:
@@ -1383,7 +1402,8 @@ class SessionRoutes:
                        ("session_id", "project", "worktree_id", "title", "title_user_set", "cwd", "agent_kind",
                         "created_at_est", "agent_session_id", "command")}
             processing = view.state == "running" and ms.running and not ms.dormant and self.server.manager._processing_state(ms)
-            session.update(running=ms.running, dormant=ms.dormant, exit_code=ms.exit_code)
+            session.update(running=ms.running, dormant=ms.dormant, exit_code=ms.exit_code,
+                           needs_attention=ms.attention_required or agent_cli(record.agent_kind).has_pending_question(ms))
             session.update(TranscriptActivity.fields(processing, ms.processing_started_at,
                                                     agent_cli(record.agent_kind).activity_detail(ms) if processing else None))
         current = view.binding.current if view.binding else None
@@ -1525,7 +1545,11 @@ class SessionRoutes:
             response["legacy_processing_since"] = status["processing_since"]
             response["legacy_activity"] = status["activity"]
         response["lifecycle"] = self.capabilities(ticket, view, online)
-        if response["launchable"]:
+        if response["launchable"] and (ticket.workspace.record(ticket.folder) or (ticket.folder / CONFIG).is_file()):
+            response["permission"] = ticket.workspace.task_scope(ticket.folder).permission
+        elif response["lifecycle"]:
+            response["permission"] = response["lifecycle"]["permission"]
+        if response["launchable"] or (ticket.coordinator and view.binding):
             config = ticket.workspace.config
             response["catalog"] = {provider: [{"id": name, "efforts": config.efforts[provider]} for name in names]
                                    for provider, names in config.models.items()}
@@ -1561,12 +1585,13 @@ class SessionRoutes:
             name: ws.config.efforts[provider] for name in ws.config.models[provider]}
         available = {f"{provider}:{name}": [level for level in efforts if level not in {"none", "minimal", "low"}]
                      for name, efforts in levels.items()}
-        local = ws.task_scope(ticket.folder) if (ticket.folder / CONFIG).is_file() else Scope()
+        local = ws.task_scope(ticket.folder) if ws.record(ticket.folder) or (ticket.folder / CONFIG).is_file() else Scope()
         scope = local.model_copy(update={"kind": "task" if ticket.planned else local.kind, "model": model, "effort": effort})
         return ws.validate_choice(ticket.folder, scope, available).route
 
     async def launch(self, ticket: Ticket, route: Route, previous: Binding | None, first_message: str,
-                     settings: CoordinatorSettings | None = None, original: tuple[HistoryEntry, Record] | None = None) -> None:
+                     settings: CoordinatorSettings | None = None, original: tuple[HistoryEntry, Record] | None = None,
+                     *, fork: bool = False) -> None:
         folder = ticket.folder
         ws = OpeningWorkspace(ticket.workspace.root, termdeck_port=ticket.workspace.termdeck_port)
         ticket.eligible()
@@ -1577,7 +1602,9 @@ class SessionRoutes:
             "workspace-write" if route.provider == "codex" else "accept-edits", route.name, route.effort, False, True)
         request = startup.creation(ticket, route, title)
         if previous:
-            bootstrap = Instructions.read("renew")
+            bootstrap = first_message
+            if fork:
+                request._fork_from = previous.current.agent_session_id
         else:
             bootstrap, request.description = await self.opening(ticket, ws, first_message)
         self.require_launch_state(Ticket.resolve(self.server, ticket.project, ticket.id), previous)
@@ -1631,10 +1658,18 @@ class SessionRoutes:
             if any(g.session_id == sid or (g.route.provider, g.agent_session_id) ==
                    (route.provider, generation.agent_session_id) for g in retired):
                 raise HTTPException(409, "Renew returned a previously bound conversation")
+            previous_requests = previous.previous_requests if previous else []
+            if previous and not fork:
+                from agentoon.request_tree import RequestTree
+
+                tree = RequestTree(ws)
+                previous_requests = [tree.identifier(ws, child) for child in tree.children.get(folder, [])]
             Bindings.write(ticket, Binding(root=str(ws.root), project=ticket.project, id=ticket.id,
-                                           current=generation, retired=retired))
+                                           current=generation, retired=retired, previous_requests=previous_requests))
             published = True
             LaunchAttempt.settled(ticket, generation)
+            if previous and ws.is_request(folder):
+                ws.mark(folder, "active")
         finally:
             if not published:
                 try:
@@ -1734,15 +1769,24 @@ class SessionRoutes:
             Bindings.write(ticket, binding)
 
     async def transition(self, ticket: Ticket, change: Transition) -> Record:
+        replacing = change.action in {"renew", "fork"} and not change.retry_retirement
+        if replacing and not change.first_message.strip():
+            raise HTTPException(422, "Enter your first message for the new session")
+        if change.retry_retirement and change.first_message:
+            raise HTTPException(422, "Retry retirement without a message")
         anytime = change.action == "restart"
         ticket.eligible(allow_busy=anytime)
         view = self.lookup.coordinator(ticket)
         binding = view.binding
         current = binding.current if binding else None
         if view.legacy_history and change.action != "play":
+            if change.action == "fork" or change.permission:
+                raise HTTPException(422, "Forking or choosing new permissions requires a desktop session")
             ticket.eligible()  # the standalone server's restart still needs an idle task
             await StandaloneLifecycle(self, ticket, change).run()
             response = await self.get(ticket.project, ticket.id)
+            if replacing:
+                response["opening_message_accepted"] = True
             if response["retirement_pending"]:
                 response["error"] = "The new standalone coordinator is authoritative. Retry previous retirement from Terminal."
             return response
@@ -1752,7 +1796,7 @@ class SessionRoutes:
             raise HTTPException(409, view.unavailable_reason or "This task already has read-only coordinator history")
         if change.action != "play" and view.uncertain_attempt:
             raise HTTPException(409, "A previous renewal may have delivered its opening message; no replacement was started")
-        if change.first_message and (current or change.action != "play" or not change.first_message.strip()):
+        if change.first_message and not replacing and (current or change.action != "play" or not change.first_message.strip()):
             raise HTTPException(422, "An opening message requires a new coordinator")
         if bool(change.model) != bool(change.effort) or (change.disable_effects and change.action != "restart"):
             raise HTTPException(422, "Choose both model and effort; effects are a restart setting")
@@ -1785,25 +1829,28 @@ class SessionRoutes:
                 raise HTTPException(409, "The coordinator changed during preparation")
             if view.session and not anytime:
                 self.require_idle(view.session)
-            if change.action == "renew" or not current:
+            if replacing or not current:
                 if current:
-                    if current.route.provider != route.provider:
-                        raise HTTPException(422, "Renew must keep the assigned coordinator provider")
+                    if change.action == "fork" and current.route.provider != route.provider:
+                        raise HTTPException(422, "Fork must keep the assigned coordinator provider")
                     self.lookup.verify_desktop_source(entry)
-                settings = CoordinatorSettings.read(ticket, entry, row) if current else None
-                if change.permission and not current:
+                settings = CoordinatorSettings.read(ticket, entry, row) if current and current.route.provider == route.provider else None
+                if change.permission:
                     allowed = {value for value, _ in agent_cli(route.provider).ui_permission_options}
+                    if route.provider == "claude":
+                        allowed.add("plan")
                     if change.permission not in allowed:
                         raise HTTPException(422, f"Choose one of: {', '.join(sorted(allowed))}")
                     settings = CoordinatorSettings(change.permission, route.name, route.effort, False, True)
-                await self.launch(ticket, route, binding, change.first_message, settings, (entry, row) if entry else None)
+                await self.launch(ticket, route, binding, change.first_message, settings, (entry, row) if entry else None,
+                                  fork=change.action == "fork")
                 if current:
                     await self.retire(ticket, Bindings.read(ticket))
             else:
                 if change.action == "play" and change.model:
                     raise HTTPException(422, "Play resumes the bound coordinator without settings changes")
                 if current.route.provider != route.provider:
-                    raise HTTPException(422, "Restart cannot change the provider; use Renew instead")
+                    raise HTTPException(422, "Use Start fresh to change the provider")
                 await self.restart(ticket, refreshed, route, change)
         response = await self.get(ticket.project, ticket.id)
         if change.first_message:
@@ -1818,7 +1865,8 @@ class SessionRoutes:
             raise HTTPException(409, "A coordinator action or send is already in progress")
         self.mutating.add(ticket.key)
         try:
-            if change.permission and change.action != "play":
+            if change.permission and (change.action not in {"play", "renew"} or change.retry_retirement or
+                                      (change.action == "play" and change.expected_session_id is not None)):
                 raise HTTPException(422, "A permission is chosen only when starting a new coordinator")
             if change.action == "resume":
                 return await self.resume(ticket, change)
@@ -1950,7 +1998,8 @@ class StandaloneLifecycle:
 
     async def run(self) -> None:
         change = self.change
-        if (change.expected_session_id is not None or change.first_message or bool(change.model) != bool(change.effort)
+        if (change.expected_session_id is not None or (change.first_message and change.action != "renew")
+                or bool(change.model) != bool(change.effort)
                 or (change.disable_effects and change.action != "restart")
                 or (change.retry_retirement and (change.action != "renew" or change.model))):
             raise HTTPException(422, "Use only the task capability and supported lifecycle settings")
@@ -2004,7 +2053,7 @@ class StandaloneLifecycle:
         if not models or effort not in models.get(name, []):
             raise HTTPException(422, "The standalone provider does not list that model and effort")
         workspace = self.ticket.workspace
-        local = workspace.task_scope(self.ticket.folder) if (self.ticket.folder / CONFIG).is_file() else Scope()
+        local = workspace.task_scope(self.ticket.folder) if workspace.record(self.ticket.folder) or (self.ticket.folder / CONFIG).is_file() else Scope()
         scope = local.model_copy(update={"kind": "task", "model": f"{entry.provider}:{name}", "effort": effort})
         return workspace.validate_choice(self.ticket.folder, scope, {f"{entry.provider}:{name}": [effort]}).route
 
@@ -2033,7 +2082,7 @@ class StandaloneLifecycle:
     async def renew(self, client: httpx.AsyncClient, entry: HistoryEntry, row: Record, marker: Record,
                     lineage: LegacyLineage | None, settings: CoordinatorSettings, route: Route) -> None:
         ticket = self.ticket
-        bootstrap = Instructions.read("renew")
+        bootstrap = self.change.first_message
         existing = self.legacy.rows("sessions.json") + self.legacy.rows("closed_sessions.json")
         LaunchAttempt.legacy_claim(ticket, entry, "renew")
         request = settings.creation(ticket, route, entry.title)
@@ -2170,8 +2219,10 @@ def install(app: FastAPI, server: TermdeckServer, *, standalone_data_dir: Path |
     from agentoon.desktop.requests import RequestRoutes
 
     routes = SessionRoutes(server, standalone_data_dir, standalone_transport)
-    app.add_api_route("/api/at/conversation", ConversationView(routes).get, methods=["GET"])
-    app.add_api_route("/api/at/requests", RequestRoutes(routes).post, methods=["POST"])
+    app.state.agentoon_conversation = ConversationView(routes)
+    app.add_api_route("/api/at/conversation", app.state.agentoon_conversation.get, methods=["GET"])
+    app.state.agentoon_requests = RequestRoutes(routes)
+    app.add_api_route("/api/at/requests", app.state.agentoon_requests.post, methods=["POST"])
     app.state.agentoon_relays = routes.relays
     app.add_api_route("/api/at/sessions", routes.get, methods=["GET"])
     app.add_api_route("/api/at/sessions", routes.post, methods=["POST"])

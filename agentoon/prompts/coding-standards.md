@@ -1,6 +1,6 @@
 # Coding standards
 
-Each code folder owns one coherent area of behavior and its own .oo/knowledge.md and .oo/memory.md. Put shared behavior in a shared folder with a clear owner. Keep callers' special cases in the calling folder. Use headings for related concepts. Split folders when their responsibilities, dependencies and rules can evolve independently.
+Each code folder owns one coherent area of behavior and its own knowledge and memory. Put shared behavior in a shared folder with a clear owner. Keep callers' special cases in the calling folder. Use headings for related concepts. Split folders when their responsibilities, dependencies and rules can evolve independently.
 
 Inspect the owning symbols and their callers before editing. Follow local patterns, preserve existing work, use descriptive names and explicit types, keep imports free of side effects and let unexpected failures surface. Verify through the normal entry point and state what was checked.
 

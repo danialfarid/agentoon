@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 from aiohttp import ClientSession, ClientTimeout, web
 
 from agentoon.config import Prompt, Provider
+from agentoon.context_meter import ContextMeter
 from agentoon.instructions import Instructions
 from agentoon.prompt_filter import PromptFilter
 from agentoon.permission_prompt import PermissionPrompt
@@ -47,6 +48,8 @@ class PromptTrace:
         self.provider = provider
         self.preview = preview
         self.count = 0
+        self.meter: ContextMeter | None = None
+        self.skip_own_calls = False
         self.prefix = "/" + secrets.token_hex(16)
 
     @staticmethod
@@ -72,18 +75,22 @@ class PromptTrace:
             data = json.loads(body)
             removed = self.filter.apply(self.provider, data)
             before = len(body)
-            if self.role_instructions:
+            # Claude Code's own calls (quota probe, session title) carry no tools; an agent's always carry Agentoon's.
+            agent_call = not self.skip_own_calls or bool(data.get("tools"))
+            if self.role_instructions and agent_call:
                 self.filter.add_instructions(self.provider, data, self.role_instructions)
-            if self.context_prefix:
+            if self.context_prefix and agent_call:
                 self.filter.prepend_context(self.provider, data, self.context_prefix)
             if self.cache_namespace:
                 identifier = str(uuid5(self.cache_namespace, data["model"]))
                 data["prompt_cache_key"] = identifier
                 headers = {k: v for k, v in headers.items() if k.lower() != "session-id"}
                 headers["session-id"] = identifier
-            if removed or self.context_prefix or self.role_instructions:
+            if removed or (agent_call and (self.context_prefix or self.role_instructions)):
                 body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
             self.count += 1
+            if self.meter and not self.preview:
+                self.meter.observe(data, self.context_prefix)
             if self.verbose:
                 prompt = {key: value for key, value in data.items() if key in self.fields}
                 record = {"provider": self.provider, "request": self.count, "removed": removed,

@@ -384,7 +384,7 @@ class TerminalSessionManager:
 
     def create_session(self, command: str, cwd: str, title: str, project: str = "", output_path: str = "",
                        agent_rename: str | None = None, worktree: WorktreeMetadata | None = None,
-                       worktree_id: str = "root", description: str = "") -> ManagedSession:
+                       worktree_id: str = "root", description: str = "", *, fork_from: str | None = None) -> ManagedSession:
         clean_command = command.strip()
         cwd_path = Path(cwd).expanduser() if cwd.strip() else TermdeckConfig.DEFAULT_CWD
         if not cwd_path.is_dir():
@@ -395,7 +395,16 @@ class TerminalSessionManager:
             if not expanded_output_path.is_absolute():
                 expanded_output_path = cwd_path / expanded_output_path
             cleaned_output_path = str(expanded_output_path.resolve())
-        return self._create(clean_command, cwd_path, title, initial_command=None, agent_rename=agent_rename,
+        initial_command = None
+        fork_parent = None
+        if fork_from:
+            agent = agents.detect_agent_cli(clean_command)
+            if not agent.supports_fork or agent.fork_via_live_source:
+                raise ValueError("This provider cannot fork a saved conversation")
+            initial_command = agent.fork_command(clean_command, fork_from, title)
+            fork_parent = fork_from if agent.fork_tracks_parent else None
+        return self._create(clean_command, cwd_path, title, initial_command=initial_command, agent_rename=agent_rename,
+                            fork_parent_agent_session_id=fork_parent,
                             project=project, output_path=cleaned_output_path, worktree=worktree,
                             worktree_id=worktree_id, description=description)
 
@@ -691,7 +700,8 @@ class TerminalSessionManager:
                                 mark_activity=False)
         ms.terminal_history_cleared_for_spawn = False
         ms.exit_code = None
-        process_command = self._agent_launch_command(agent, command) if agent.is_agent and not reattach else command
+        managed = self.desktop_mode and "agentoon_ops" in command and "--interactive" in command
+        process_command = self._agent_launch_command(agent, command) if agent.is_agent and not reattach and not managed else command
         if self.desktop_mode and not reattach:
             from agentoon.coordinator import Coordinator
 
@@ -1069,7 +1079,8 @@ class TerminalSessionManager:
             ApiFields.DETACHED: ms.detached_live and not ms.attached,
             WsMessageFields.PROCESSING: processing,
             ApiFields.NEEDS_ATTENTION: ms.attention_required or agents.agent_cli(ms.record.agent_kind).has_pending_question(ms),
-            ApiFields.ACTIVITY: agents.agent_cli(ms.record.agent_kind).activity_detail(ms),
+            ApiFields.ACTIVITY: (agents.agent_cli(ms.record.agent_kind).activity_detail(ms)
+                                 if processing or not self.desktop_mode else None),
             "processing_since": ms.processing_started_at,
             "last_completed_at": ms.last_completed_at,
             "last_activity_at": ms.last_activity_at,

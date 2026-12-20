@@ -9,7 +9,7 @@
 <link rel="apple-touch-icon" href="/static/termdeck-192.png">
 <link rel="stylesheet" href="/static/vendor/xterm.css">
 <link rel="stylesheet" href="/static/vendor/codicons/codicon.css">
-<link rel="stylesheet" href="/static/style.css?v=20261128-debug-values">
+<link rel="stylesheet" href="/static/style.css?v=20261205-search-scope-icon">
 <link rel="stylesheet" href="/filebrowser/static/file_browser_shared.css">
 <link rel="stylesheet" href="/static/at_core.css">
 <link rel="stylesheet" href="/static/at_sidebar.css">
@@ -59,6 +59,7 @@
     <div id="update-install-method"></div>
     <div id="update-install-safety">Running agents stay alive; only the TermDeck server briefly restarts.</div>
     <pre id="update-install-command"></pre>
+    <a id="update-install-release" hidden target="_blank" rel="noopener">Open release notes</a>
     <button id="update-install-run" type="button">Run update</button>
     <span id="update-install-state" role="status"></span>
     <pre id="update-install-output" tabindex="0" aria-label="Update output"></pre>
@@ -199,7 +200,7 @@
     </div>
     <span class="footer-spacer"></span>
     <button id="keys-btn" title="Keyboard shortcuts"><span class="codicon codicon-keyboard"></span></button>
-    <button id="settings-gear" title="Settings"><span class="codicon codicon-settings-gear"></span></button>
+    <button id="settings-gear" title="Settings" aria-label="Settings"><span class="codicon codicon-settings-gear"></span></button>
   </div>
 </div>
 <button id="mobile-sidebar-toggle" title="Show sidebar" aria-label="Show sidebar">
@@ -340,6 +341,7 @@
           <button id="file-unavailable-close" type="button">Close tab</button>
         </div>
       </div>
+      <div id="file-loading" class="hidden" role="status" aria-live="polite"><span class="terminal-search-spinner" aria-hidden="true"></span><span id="file-loading-name"></span></div>
       <div id="secondary-editor-pane" class="hidden">
         <div id="secondary-editor-head">
           <select id="secondary-file-select" aria-label="Secondary file"></select>
@@ -740,14 +742,14 @@
 <script src="/static/unicorn_lang.js"></script>
 <!-- One class, split across files: app.js declares TermdeckApp (constants, constructor, core);
      the app_*.js files attach method groups to its prototype; app_boot.js instantiates. Order matters. -->
-<script src="/static/app.js?v=20261017-send-esc"></script>
-<script src="/static/app_search_git.js?v=20261202-terminal-find"></script>
+<script src="/static/app.js?v=20261216-standalone"></script>
+<script src="/static/app_search_git.js?v=20261216-standalone"></script>
 <script src="/static/app_root_file_history.js"></script>
-<script src="/static/app_markdown_files.js?v=20261017-send-esc"></script>
-<script src="/static/app_terminal.js?v=20261202-terminal-find"></script>
+<script src="/static/app_markdown_files.js?v=20261216-standalone"></script>
+<script src="/static/app_terminal.js?v=20261204-prompt-history"></script>
 <script src="/static/app_terminal_debug.js"></script>
-<script src="/static/app_settings_ui.js?v=20261128-find-close"></script>
-<script src="/static/app_misc_ui.js?v=20260917-info-copy"></script>
+<script src="/static/app_settings_ui.js?v=20261216-standalone"></script>
+<script src="/static/app_misc_ui.js?v=20261216-standalone"></script>
 <script src="/static/python_debug_inspector.js?v=20261128-debug-values"></script>
 <script src="/static/python_debug_panel.js?v=20261128-debug-values"></script>
 <script src="/static/python_debug_ui.js?v=20261128-debug-location"></script>

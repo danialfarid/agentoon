@@ -17,6 +17,51 @@ class Server(TypedDict):
 
 class CodeTools:
     @staticmethod
+    def desktop_codex_arguments(kind: Kind) -> list[str]:
+        if kind in {"domain", "task"}:
+            tools = ("discover_symbols", "answer_dream", "read_reference")
+        elif kind in {"code", "reader"}:
+            tools = ("find_code", "read_excerpt", "read_code")
+        else:
+            return []
+        return [arg for tool in tools for arg in ("-c", f'mcp_servers.agentoon_ops.tools.{tool}.approval_mode="approve"')]
+
+    @staticmethod
+    def desktop_claude_arguments(kind: Kind, command: list[str], skills: bool = True) -> list[str]:
+        # The cuts the relay makes for Codex, made by Claude Code itself: account connectors, delegation,
+        # messaging and scheduling tools. Web tools and skills stay as names the agent loads on demand.
+        # UX and browser sessions keep their own tools.
+        if kind in {"domain", "task"}:
+            tools: list[str] = []
+        elif kind == "reader":
+            tools = ["Read", "Grep", "Glob", "Bash"]
+        elif kind in {"code", "ops"}:
+            tools = ["Read", "Grep", "Glob", "Edit", "Write", "Bash"]
+        else:
+            return []
+        if "--tools" in command:
+            return []
+        flags = ["--strict-mcp-config"] if skills else ["--strict-mcp-config", "--disable-slash-commands"]
+        tools += ["ToolSearch", "WebSearch", "WebFetch", *(["Skill"] if skills else [])]
+        return [flag for flag in flags if flag not in command] + ["--tools", ",".join(tools)]
+
+    @staticmethod
+    def desktop_claude_environment(native_memory: bool) -> dict[str, str]:
+        # Git status differs per session and would end the shared prompt prefix. CLAUDE.md stays loaded.
+        environment = {"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1"}
+        if not native_memory:
+            environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        return environment
+
+    @staticmethod
+    def strip_legacy_reader_options(command: list[str], provider: Provider) -> None:
+        legacy = ["--disable", "shell_tool"] if provider == "codex" else ["--strict-mcp-config", "--tools", ""]
+        for index in range(len(command) - len(legacy) + 1):
+            if command[index:index + len(legacy)] == legacy:
+                del command[index:index + len(legacy)]
+                return
+
+    @staticmethod
     def interactive_environment(name: str, server: Server) -> list[str]:
         if name not in {"agentoon_ops", "agentoon_reader"} or "--interactive" not in server["args"]:
             return []
@@ -31,6 +76,7 @@ class CodeTools:
         self.read_root = source if not write and not operations_only else None
         self.mcp_only = operations_only
         self.browser_role = False
+        self.design_role = False
         self.servers: dict[str, Server] = {}
         if debug:
             if not settings.debugger:
@@ -41,8 +87,9 @@ class CodeTools:
             self.servers["mcp-debugger"] = Server(command=executable, args=args)
 
     def add_role_integrations(self, kind: Kind) -> None:
-        self.browser_role = kind in {"task", "code"}
-        roles = {"task": ("documents", "research"), "code": ("browser",)}
+        self.browser_role = kind == "browser"
+        self.design_role = kind == "ux"
+        roles = {"task": ("documents", "research"), "ux": ("design",), "browser": ("browser", "research")}
         for name in roles.get(kind, ()):
             variable = f"AGENTOON_{name.upper()}_MCP"
             if command := os.environ.get(variable):
@@ -83,9 +130,9 @@ class CodeTools:
             if forward:
                 options.extend(["-c", f'{prefix}.env_vars={json.dumps(forward)}'])
                 requests = os.getenv("AGENTOON_DESKTOP_PORT") and "--completion" not in server["args"]
-                approved = ("request", "respond", "cancel_request") if requests else ("ask_user", "cancel_question")
+                approved = ("request", "ask", "final_answer", "answer_question", "cancel_question") if requests else ("ask_user", "cancel_question")
                 if name == "agentoon_reader":
-                    approved += ("find_code", "read_excerpt")
+                    approved += ("find_code", "read_excerpt", "read_code")
                 elif name == "agentoon_ops":
                     approved += ("remember", "list_domains", "list_requests" if requests else "list_tasks")
                 if "--completion" in server["args"]:

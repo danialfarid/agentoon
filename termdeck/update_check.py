@@ -11,6 +11,8 @@ from termdeck.util import TimeUtil
 
 class UpdateCheckService:
     RELEASE_API_URL = "https://api.github.com/repos/danialfarid/termdeck/releases/latest"
+    RELEASE_URL_PREFIX = "https://github.com/danialfarid/termdeck/releases/"
+    USER_AGENT = "termdeck-update-check"
     VERSION_PATTERN = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
     def __init__(self, cache_file: Path, cache_seconds: float, timeout_seconds: float = 5.0,
@@ -37,7 +39,7 @@ class UpdateCheckService:
                 return status
 
     async def _fetch_release(self) -> dict[str, object]:
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "termdeck-update-check"}
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": self.USER_AGENT}
         async with httpx.AsyncClient(timeout=self.timeout_seconds, follow_redirects=True,
                                      transport=self.transport) as client:
             response = await client.get(self.RELEASE_API_URL, headers=headers)
@@ -48,7 +50,7 @@ class UpdateCheckService:
         tag = str(payload.get("tag_name") or "")
         version = self._version_tuple(tag)
         release_url = str(payload.get("html_url") or "")
-        if version is None or not release_url.startswith("https://github.com/danialfarid/termdeck/releases/"):
+        if version is None or not release_url.startswith(self.RELEASE_URL_PREFIX):
             raise ValueError("GitHub release response is missing a valid tag or URL")
         return {"checked_at": time.time(), "checked_at_est": TimeUtil.now_est_naive_iso(),
                 "latest_version": ".".join(str(part) for part in version), "release_url": release_url,
@@ -87,3 +89,9 @@ class UpdateCheckService:
     def _version_tuple(cls, version: str) -> tuple[int, int, int] | None:
         match = cls.VERSION_PATTERN.fullmatch(version.strip())
         return tuple(int(part) for part in match.groups()) if match else None
+
+
+class AgentoonUpdateCheckService(UpdateCheckService):
+    RELEASE_API_URL = "https://api.github.com/repos/danialfarid/agentoon/releases/latest"
+    RELEASE_URL_PREFIX = "https://github.com/danialfarid/agentoon/releases/"
+    USER_AGENT = "agentoon-update-check"

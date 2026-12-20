@@ -16,12 +16,13 @@
     task(project, id) {
       const key = this.key(project, id);
       if (!this.drafts.has(key)) {
-        let text = null, provenance = null;
+        let text = null, provenance = null, replacement = null;
         try {
           text = localStorage.getItem(key);
           provenance = localStorage.getItem(`${key}.provenance`);
+          replacement = sessionStorage.getItem(`${key}.replacement`);
         } catch (_) { /* browser storage disabled */ }
-        this.drafts.set(key, {key, project, id, provenance, hasDraft: text !== null, markdownPromptDraft: text ?? "",
+        this.drafts.set(key, {key, project, id, provenance, replacement, hasDraft: text !== null, markdownPromptDraft: text ?? "",
           promptQueue: [], revision: 0});
       }
       return this.drafts.get(key);
@@ -30,6 +31,14 @@
     bind(view, draft) {
       this.owners.set(view, draft);
       view.markdownPromptDraft = draft.markdownPromptDraft;
+    }
+
+    replaceSession(draft, replacement) {
+      draft.replacement = replacement;
+      try {
+        if (replacement) sessionStorage.setItem(draft.key + ".replacement", replacement);
+        else sessionStorage.removeItem(draft.key + ".replacement");
+      } catch (_) { return; }
     }
 
     owner(view) {
@@ -176,15 +185,48 @@
     // TermDeck's own permission list for the provider; the default is what Agentoon coordinators used before.
     static defaultPermission = {codex: "workspace-write", claude: "accept-edits"};
 
-    fillPermissions() {
+    fillPermissions(preferred = this.permission.value) {
       const provider = this.provider.value;
-      const entries = this.app.agentPermissions?.(provider) || [];
-      const previous = this.permission.value;
+      const entries = [...(this.app.agentPermissions?.(provider) || [])];
+      if (provider === "claude" && !entries.some(option => option.value === "plan")) {
+        entries.push({label: "Read only (plan)", value: "plan"});
+      }
+      const previous = provider === "claude" ? ({"read-only": "plan", "workspace-write": "accept-edits"}[preferred] || preferred)
+        : ({plan: "read-only", "accept-edits": "workspace-write"}[preferred] || preferred);
       this.permission.replaceChildren(...entries.map(entry => new Option(entry.label, entry.value)));
       const values = entries.map(entry => entry.value);
       this.permission.value = values.includes(previous) ? previous
         : values.includes(LaunchPicker.defaultPermission[provider]) ? LaunchPicker.defaultPermission[provider] : values[0] || "";
       this.permission.hidden = !entries.length;
+    }
+
+    // Same controls in the create form: start from the catalog and the values the footer shows.
+    prepare(catalog, from = null) {
+      this.project = window.AT.project;
+      this.catalog = JSON.parse(JSON.stringify(catalog || {}));
+      this.provider.value = from?.provider.value || (this.catalog.codex?.length ? "codex" : "claude");
+      this.populate();
+      if (from?.model.value && [...this.model.options].some(option => option.value === from.model.value)) {
+        this.model.value = from.model.value;
+        this.fillEfforts();
+      }
+      if (from?.effort.value && [...this.effort.options].some(option => option.value === from.effort.value)) this.effort.value = from.effort.value;
+      this.fillPermissions(from?.permission.value || undefined);
+      if (!this.model.options.length) void this.discover();
+    }
+
+    apply(choice) {
+      const [provider, model] = choice.model.split(/:(.*)/s);
+      if (this.provider.value !== provider) {
+        this.provider.value = provider;
+        this.populate();
+      }
+      if (![...this.model.options].some(option => option.value === model)) this.model.append(new Option(model, model));
+      this.model.value = model;
+      this.fillEfforts();
+      if (![...this.effort.options].some(option => option.value === choice.effort)) this.effort.append(new Option(choice.effort, choice.effort));
+      this.effort.value = choice.effort;
+      this.fillPermissions(choice.permission);
     }
 
     choice() {
@@ -483,6 +525,7 @@
 
     refreshSelection({leaveHistory = false} = {}) {
       if (this.app.activeFileKey != null) return;
+      this.updateHistoryIdentity();
       if (this.current()) {
         if (leaveHistory && this.entry && !this.entry.legacy && this.snapshot?.session) this.showCurrentTask();
         void this.read();
@@ -496,9 +539,102 @@
       this.clear();
       if (this.selection && this.draft?.openingAttempt && this.draft.openingSnapshot) {
         this.apply(this.draft.openingSnapshot, true);
-      } else if (this.selection) this.message("Loading request session…");
-      else this.message("Select a request.");
+      } else if (this.selection || this.at.loadingRequests) {
+        this.message(this.selection ? "Loading request session…" : "Loading requests…");
+        this.notice.classList.add("loading");
+      } else this.message(this.at.items.length ? "Select a request." : "");
       void this.read();
+    }
+
+    updateHistoryIdentity() {
+      const title = this.$("history-title");
+      const presentation = window.ATRequestIdentity;
+      if (!title || !presentation) return;
+      const item = this.at.selected && this.at.item?.(this.at.selected);
+      // A surface created again (a new at:ready) takes over the row the previous one built.
+      const existing = !this.historyIdentityRow && title.parentElement?.closest(".at-history-title-row");
+      if (existing) {
+        this.historyIdentityRow = existing;
+        this.historyRoleIcon = existing.querySelector(":scope > .at-role-icon");
+        this.historyDomain = existing.querySelector(":scope > .at-history-domain");
+      }
+      if (!this.historyIdentityRow) {
+        this.historyIdentityRow = document.createElement("span");
+        this.historyIdentityRow.className = "at-history-title-row";
+        this.historyRoleIcon = document.createElement("span");
+        this.historyRoleIcon.className = "at-role-icon";
+        this.historyRoleIcon.setAttribute("role", "img");
+        this.historyDomain = document.createElement("span");
+        this.historyDomain.className = "at-history-domain";
+        title.before(this.historyIdentityRow);
+        this.historyIdentityRow.append(this.historyRoleIcon, this.historyDomain, title);
+      }
+      this.historyRoleIcon.hidden = !item;
+      this.historyDomain.hidden = !item;
+      if (!item) return;
+      const identity = presentation.describe(item);
+      presentation.icon(this.historyRoleIcon, identity);
+      this.historyDomain.hidden = !identity.scope;
+      this.historyDomain.textContent = identity.scope ? identity.scope + " ·" : "";
+      this.historyIdentityRow.title = [identity.description, item.title].filter(Boolean).join(" · ");
+      this.updateHistoryMeta(this.snapshot);
+    }
+
+    static ago(timestamp) {
+      const seconds = Math.max(0, Math.round((Date.now() - timestamp) / 1000));
+      if (seconds < 60) return "active just now";
+      const [value, unit] = seconds < 3600 ? [seconds / 60, "m"] : seconds < 86400 ? [seconds / 3600, "h"] : [seconds / 86400, "d"];
+      return `active ${Math.floor(value)}${unit} ago`;
+    }
+
+    // Second header line: state · role · model effort · tokens $ · last activity.
+    updateHistoryMeta(snapshot = this.snapshot) {
+      const group = this.$("history-title-group");
+      const presentation = window.ATRequestIdentity;
+      if (!group || !presentation) return;
+      this.historyMeta ||= group.querySelector(":scope > .at-history-meta");
+      if (!this.historyMeta) {
+        this.historyMeta = document.createElement("span");
+        this.historyMeta.className = "at-history-meta";
+        group.append(this.historyMeta);
+      }
+      const item = this.at.selected && this.at.item?.(this.at.selected);
+      const own = item && (!snapshot || snapshot.id === this.at.selected) ? snapshot : null;
+      this.historyMeta.hidden = !item;
+      if (!item) return;
+      const identity = presentation.describe(item);
+      const role = presentation.kinds?.[identity.role]?.[1] || "Request";
+      const session = own?.session;
+      const processing = !!session && this.app.processingStates?.get(session.session_id) === true;
+      const notStarted = item.status !== "done" && own?.state === "unbound" && own.fresh === true && !own.replacement;
+      const state = item.status === "done" ? "done" : !own ? "" : own.replacement ? (own.fresh ? "starting fresh" : "fork pending")
+        : notStarted ? "not started" : own.state === "unbound" ? "no session" : processing ? "working"
+        : own.state === "running" ? "idle" : own.state || "";
+      this.historyIdentityRow?.classList.toggle("at-not-started", notStarted);
+      const model = String(own?.model || item.extra?.agent_model || "").replace(/^[^:]+:/, "");
+      const effort = own?.effort || item.extra?.agent_effort || "";
+      const id = this.at.selected;
+      const usage = this.historyUsage && this.historyUsage.id === id ? this.historyUsage.text : "";
+      const latest = this.at.sidebar?.activity?.times?.get(id);
+      const text = [state, role, [model, effort].filter(Boolean).join(" "), usage,
+        latest && !notStarted ? TaskSessions.ago(latest) : ""].filter(Boolean).join(" · ");
+      if (this.historyMeta.textContent !== text) this.historyMeta.textContent = text;
+      this.loadHistoryUsage(id);
+    }
+
+    loadHistoryUsage(id) {
+      const usage = this.at.sidebar?.usage;
+      const Usage = window.ATRequestUsage;
+      const project = this.at.project;
+      if (!usage || !Usage || !project) return;
+      const previous = this.historyUsage;
+      if (previous?.id === id && previous.project === project && Date.now() - previous.at < 60000) return;
+      this.historyUsage = {id, project, at: Date.now(), text: previous?.id === id ? previous.text : ""};
+      void usage.get(project, id).then(data => {
+        if (this.at.project !== project || this.historyUsage?.id !== id) return;
+        this.historyUsage.text = data && !["empty", "unavailable"].includes(data.coverage) ? Usage.summary(data) : "";
+        this.updateHistoryMeta(this.snapshot);
+      });
     }
 
     clear() {
@@ -578,13 +714,23 @@
     }
 
     apply(snapshot, force = false, autoHistory = true) {
-      const draftKey = this.draft?.key;
+      const draft = this.draft;
+      const draftKey = draft?.key;
+      if (draft?.replacement) {
+        const [action, token] = draft.replacement.split(":");
+        if (snapshot.lifecycle?.token === token) {
+          snapshot = {...snapshot, state: "unbound", launchable: true, fresh: action === "renew",
+            session: null, binding: null, current_history: null, legacy_history: null, resumable: false,
+            replacement: action, previousBinding: snapshot.previousBinding ?? snapshot.binding};
+        } else this.draftStore.replaceSession(draft, null);
+      }
       if (snapshot.coordinator && snapshot.assigned === true) this.knownStarted.add(draftKey);
-      if (snapshot.state === "unbound" && this.knownStarted.has(draftKey)) {
+      if (snapshot.state === "unbound" && !snapshot.replacement && this.knownStarted.has(draftKey)) {
         snapshot = {...snapshot, state: "unavailable", fresh: false, launchable: false,
-          unavailable_reason: "The previously selected coordinator history is no longer authorized."};
+          unavailable_reason: "The earlier session of this request is no longer available."};
       }
       const previous = this.snapshot;
+      this.updateHistoryMeta(snapshot);
       const changed = force || !previous || this.sid !== (snapshot.session?.session_id ?? null) ||
         (!!snapshot.session && this.app.activeId !== snapshot.session.session_id && this.app.activeFileKey === null) ||
         previous.binding !== snapshot.binding || previous.state !== snapshot.state ||
@@ -592,7 +738,10 @@
         previous.session?.created_at_est !== snapshot.session?.created_at_est ||
         previous.session?.agent_kind !== snapshot.session?.agent_kind;
       this.snapshot = snapshot;
-      this.picker.configure(snapshot.catalog);
+      if (snapshot.launchable) {
+        this.picker.configure(snapshot.catalog);
+        if (changed) this.picker.fillPermissions(snapshot.permission || LaunchPicker.defaultPermission[this.picker.provider.value]);
+      }
       if (snapshot.legacy_history) {
         const legacy = snapshot.legacy_history;
         if (this.entry?.legacy && !this.entry.legacyCurrent && snapshot.history.some(item => item.key === this.entry.key)) {
@@ -609,7 +758,7 @@
         this.layoutLegacy(previous);
         if (snapshot.error) this.message(snapshot.error);
         else if (snapshot.retirement_pending && !this.entry?.failed && !this.entry?.promptProblem &&
-            !this.notice.textContent) this.message("Previous standalone retirement needs attention. Retry from Terminal.");
+            !this.notice.textContent) this.message("Closing the previous session needs attention. Retry it from the request menu.");
         return;
       }
       if (this.entry && !this.entry.legacy && snapshot.state === "running" && snapshot.session && chatty(snapshot)) {
@@ -656,11 +805,25 @@
         this.app.processingStates.set(snapshot.session.session_id, snapshot.session.processing === true);
       }
       this.app.updateHistoryThinkingIndicator();
-      if (snapshot.error || snapshot.retirement_pending) {
-        this.message(snapshot.error || "The previous coordinator is quarantined; closing it still needs attention.",
-          ["Retry retirement", () => void this.renew(snapshot.id, snapshot)]);
+      if (snapshot.replacement && changed) {
+        const title = this.at.item?.(snapshot.id)?.title || "this request";
+        this.message(snapshot.fresh
+          ? `Start fresh on ${title}: your first message starts a new session without the earlier conversation. ` +
+            "The current session is closed then and stays readable under Earlier sessions."
+          : `Fork of ${title}: your first message starts it. ` +
+            "The current session is closed then and stays readable under Earlier sessions.", ["Cancel", () => {
+          if (this.transition) return;
+          this.draftStore.replaceSession(draft, null);
+          delete draft.openingAttempt;
+          delete draft.openingSnapshot;
+          this.selection = null;
+          this.refreshSelection();
+        }]);
+      } else if (snapshot.error || snapshot.retirement_pending) {
+        this.message(snapshot.error || "The previous session could not be closed and needs attention.",
+          ["Retry closing", () => void this.renew(snapshot.id, snapshot)]);
       } else if (snapshot.renew_blocked && snapshot.session) {
-        const warning = "An earlier renewal may have delivered its opening message. This coordinator remains bound.";
+        const warning = "An earlier start may have delivered its opening message. This request keeps its current session.";
         if (this.notice.textContent !== warning) this.message(warning);
       } else if (changed) {
         this.message(snapshot.state === "unbound" ? ""
@@ -676,6 +839,7 @@
     }
 
     message(text, action = null) {
+      this.notice.classList.remove("loading");
       this.notice.replaceChildren(document.createTextNode(text));
       if (action) this.notice.append(this.button(...action));
       this.notice.hidden = !text && !action;
@@ -696,7 +860,7 @@
       this.$("history-prompt").disabled = !writable;
       this.$("attach-btn").disabled = !writable;
       this.$("history-btn").disabled = legacy || !writable || snap.state !== "running";
-      this.picker.show(writable && snap.state === "unbound");
+      this.picker.show(writable && snap.state === "unbound" && snap.fresh && snap.lifecycle?.backend !== "standalone");
       this.app.syncHistoryTranscriptStyle();
       if (legacy || !snap?.session || !this.current()) this.app.updateHistoryThinkingIndicator();
     }
@@ -722,7 +886,7 @@
       if (!session || this.snapshot?.state !== "running" || this.sid !== session.session_id ||
           this.snapshot.session.created_at_est !== session.created_at_est ||
           this.snapshot.session.agent_kind !== session.agent_kind || !session.running || session.dormant) return null;
-      return {processing: session.processing === true, since: session.processing_since,
+      return {processing: session.processing === true, attention: session.needs_attention === true, since: session.processing_since,
         activity: this.app.sessionActivityById.get(session.session_id),
         visibleTail: this.app.historyTurns.at(-1) === this.app.historyRenderedTurns.at(-1)};
     }
@@ -768,7 +932,7 @@
     legacyNotice() {
       if (!this.entry?.legacyCurrent) return "Read-only transcript";
       if (!this.snapshot?.legacy_live) return this.entry?.pollable ?
-        "Standalone transcript · coordinator not verified live" : "Read-only transcript";
+        "Transcript · the agent's session is not confirmed live" : "Read-only transcript";
       return "";
     }
 
@@ -778,7 +942,7 @@
       const uncertain = view.pending.rows.some(row => row.state === "unconfirmed");
       const text = this.legacyNotice() || entry.promptProblem ||
         (uncertain ? "Delivery unconfirmed. Check the transcript before trying again." : "") ||
-        (this.snapshot.retirement_pending ? "Previous standalone retirement needs attention. Retry from Terminal." : "");
+        (this.snapshot.retirement_pending ? "Closing the previous session needs attention. Retry it from the request menu." : "");
       const action = this.legacyWritable() ? this.recoveryAction(view) : null;
       if (this.notice.firstChild?.textContent !== text || this.notice.querySelector("button")?.textContent !== action?.[0]) {
         this.message(text, action);
@@ -849,7 +1013,8 @@
 
     async mutate(action, fields = {}, target = this.selection, expected = this.snapshot?.binding ?? null) {
       if (!this.current(target) || this.transition || !this.snapshot) return null;
-      const key = this.draft.key;
+      const draft = this.draft;
+      const key = draft.key;
       this.transitions.add(key);
       this.requestNumber++;
       this.layout();
@@ -863,6 +1028,7 @@
         if (!response.ok) {
           throw new Error(typeof snapshot.detail === "string" ? snapshot.detail : `Action refused (${response.status})`);
         }
+        if (draft.replacement && snapshot.opening_message_accepted) this.draftStore.replaceSession(draft, null);
         if (this.current(target)) this.apply(snapshot, true);
         return snapshot;
       } catch (error) {
@@ -963,7 +1129,10 @@
       let opening = false;
       try {
         const resume = this.snapshot.resumable === true;
-        const choice = resume ? {first_message: text, key: this.entry?.key ?? this.snapshot.history[0]?.key ?? null} :
+        const replacement = this.snapshot.replacement;
+        const choice = replacement ? {first_message: text, lifecycle_token: this.snapshot.lifecycle.token,
+          ...(this.snapshot.fresh && this.snapshot.lifecycle.backend === "desktop" ? this.picker.choice() : {})} :
+          resume ? {first_message: text, key: this.entry?.key ?? this.snapshot.history[0]?.key ?? null} :
           this.snapshot.binding ? {} : {...this.picker.choice(), first_message: text};
         opening = !resume && !this.snapshot.binding;
         if (opening) {
@@ -972,7 +1141,8 @@
           this.acceptDraft(submission);
           this.renderOpeningAttempt();
         }
-        const result = await this.mutate(resume ? "resume" : "play", choice, target);
+        const result = await this.mutate(replacement || (resume ? "resume" : "play"), choice, target,
+          replacement ? this.snapshot.previousBinding : this.snapshot.binding ?? null);
         if (result?.opening_message_accepted) {
           if (opening) {
             delete draft.openingAttempt;
@@ -986,7 +1156,7 @@
           return;
         }
         if (!result?.session?.running) {
-          if (opening) throw new Error("The coordinator did not accept the message");
+          if (opening) throw new Error("The agent did not accept the message");
           return;
         }
         if (opening) { delete draft.openingAttempt; delete draft.openingSnapshot; }
@@ -1013,7 +1183,7 @@
       if (!view || !this.writableView(view)) return;
       delete draft.pendingFirst;
       if (pending.sessionId !== this.sid) {
-        this.message("The coordinator changed before the first message could be queued · request draft kept");
+        this.message("The request's agent changed before the first message could be queued · draft kept");
         return;
       }
       this.app.enqueueHistoryPrompt(view, pending.submission.text, {draftSubmission: pending.submission});
@@ -1033,51 +1203,163 @@
       return button;
     }
 
-    menu(id) {
+    // place(parts) receives the three groups each time the snapshot is read; without it they stay in the node.
+    menu(id, place = null) {
       const node = document.createElement("div");
       node.className = "at-session-menu";
       const project = this.at.project;
       const openedFrom = this.selection;
       const update = (snapshot) => {
         if (this.at.project !== project || this.app.projectSlug !== project || this.selection !== openedFrom || snapshot.id !== id) return;
-        node.replaceChildren();
+        const group = name => {
+          const part = document.createElement("div");
+          part.className = "at-session-" + name;
+          return part;
+        };
+        const parts = {lifecycle: group("lifecycle"), native: group("native"), history: group("history")};
         const cap = snapshot.lifecycle;
-        if (snapshot.coordinator && cap) this.lifecycleItems(node, id, snapshot, cap, project, openedFrom);
-        if (snapshot.session) this.nativeItems(node, snapshot.session);
+        if (snapshot.coordinator && cap) this.lifecycleItems(parts.lifecycle, id, snapshot, cap, project, openedFrom);
+        if (snapshot.session) this.nativeItems(parts.native, snapshot.session, parts.lifecycle);
+        this.historyItems(parts.history, id, snapshot);
+        node.replaceChildren(parts.lifecycle, parts.native, parts.history);
+        place?.(parts);
       };
       if (this.snapshot?.id === id && this.current()) update(this.snapshot);
       void this.at.api(this.path(id)).then(update, () => node.replaceChildren());
       return node;
     }
 
-    nativeItems(node, record) {
+    menuButton(label, icon, callback, action = "") {
+      const button = this.button(label, callback);
+      const glyph = document.createElement("span");
+      glyph.className = `codicon codicon-${icon}`;
+      glyph.setAttribute("aria-hidden", "true");
+      button.prepend(glyph);
+      button.setAttribute("aria-label", label);
+      if (action) {
+        button.dataset.action = action;
+        const app = this.app;
+        if (typeof app.bindingFor === "function" && typeof app.bindingToDisplay === "function" &&
+            typeof app.keybindingDefinitions === "function" && !app.touchMobileLayoutEnabled?.()) {
+          const binding = app.bindingFor(action);
+          if (binding) button.dataset.shortcut = app.bindingToDisplay(binding);
+        }
+      }
+      return button;
+    }
+
+    async menuAction(id, action) {
+      const project = this.at.project;
+      const selection = this.selection;
+      try {
+        const snapshot = await this.at.api(this.path(id));
+        if (this.at.project !== project || this.app.projectSlug !== project || this.selection !== selection || snapshot.id !== id) return;
+        const node = document.createElement("div");
+        if (snapshot.coordinator && snapshot.lifecycle) this.lifecycleItems(node, id, snapshot, snapshot.lifecycle, project, selection);
+        if (snapshot.session) this.nativeItems(node, snapshot.session);
+        const button = [...node.querySelectorAll("button")].find(button => button.dataset.action === action);
+        if (!button && action === "at-start-fresh") this.message("Start fresh is not available for this request.");
+        if (button?.getAttribute("aria-disabled") === "true") this.message(button.title);
+        else button?.click();
+      } catch (error) {
+        if (this.at.project === project && this.selection === selection) this.message(error.message);
+      }
+    }
+
+    // Copies, export and unread go in the "Session" submenu; Stop session sits with Restart / Fork / Start fresh.
+    nativeItems(node, record, lifecycle = node) {
       const app = this.app;
       const session = {...(app.session(record.session_id) || {}), ...record};
       const name = () => app.titlePresentation?.(session).text || session.title || session.session_id;
+      const separator = () => {
+        if (node.childElementCount) {
+          const line = document.createElement("div");
+          line.className = "at-menu-separator";
+          node.append(line);
+        }
+      };
+      separator();
       const items = [
-        ["Copy session id", () => app.copyTextToClipboard(session.session_id, "session id copied")],
-        ["Copy session name", () => app.copyTextToClipboard(name(), "session name copied")],
+        ["Copy session id", "copy", () => app.copyTextToClipboard(session.session_id, "session id copied"), "copy-session-id"],
+        ["Copy session name", "copy", () => app.copyTextToClipboard(name(), "session name copied")],
         session.agent_session_id &&
-          ["Copy conversation id", () => app.copyTextToClipboard(session.agent_session_id, "conversation id copied")],
-        session.running && ["Stop", () => app.stopSession(session.session_id)],
-        ["Export session…", () => void app.exportSessionArchive(session)],
-        ["Info", () => void app.showSessionInfo(session)],
+          ["Copy conversation id", "copy", () => app.copyTextToClipboard(session.agent_session_id, "conversation id copied")],
+        ["Export session…", "export", () => void app.exportSessionArchive(session)],
       ];
-      for (const item of items.filter(Boolean)) node.append(this.button(...item));
+      for (const item of items.filter(Boolean)) node.append(this.menuButton(...item));
+      if (app.setSessionUnread) separator();
+      if (app.setSessionUnread) node.append(this.menuButton("Mark as unread", "mail", () => app.setSessionUnread(session.session_id, true), "mark-terminal-unread"));
+      if (session.running) lifecycle.append(this.menuButton("Stop session", "debug-stop", () => app.stopSession(session.session_id)));
+    }
+
+    // Closed sessions of this request, newest first: each opens read-only in the transcript.
+    historyItems(node, id, snapshot) {
+      for (const entry of (snapshot.history || []).slice(0, 20)) {
+        const when = String(entry.closed_at_est || "").replace(/:\d\d$/, "");
+        const label = [when ? "Closed " + when : "Earlier session", entry.provider].filter(Boolean).join(" · ");
+        const button = this.menuButton(label, "history", () => void this.openEarlier(id, entry.key));
+        button.title = entry.title || label;
+        node.append(button);
+      }
+    }
+
+    // The create form's model / effort / permission controls.
+    launchControls(container) {
+      const picker = new LaunchPicker(this.app, container, container);
+      picker.controls.classList.add("at-create-launch");
+      picker.prepare(this.picker.catalog, this.picker.model.value ? this.picker : null);
+      return picker;
+    }
+
+    // One-step create: once the new request's unbound snapshot is read, start it like the first send would.
+    async startCreated(id, choice, text) {
+      const project = this.at.project;
+      const started = Date.now();
+      const ready = () => this.snapshot?.id === id && this.current() && !!this.composer();
+      while (!ready() && Date.now() - started < 15000 && this.at.project === project && this.at.selected === id) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!ready()) return false;
+      const view = this.composer();
+      if (this.transition || this.snapshot.binding || this.snapshot.state !== "unbound" || this.snapshot.launchable !== true) {
+        this.message("Created. Start it from the prompt.");
+        return false;
+      }
+      this.picker.apply(choice);
+      this.draftStore.write(this.draft, text);
+      this.showDraft(view);
+      await this.firstMessage(view, text);
+      return true;
+    }
+
+    async openEarlier(id, key) {
+      const project = this.at.project;
+      this.at.returnToTask?.();
+      if (this.at.selected !== id) this.at.select(id);
+      const started = Date.now();
+      while (Date.now() - started < 8000 && this.at.project === project && this.at.selected === id &&
+             !(this.snapshot?.id === id && this.current())) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      const entry = this.snapshot?.id === id ? this.snapshot.history?.find(item => item.key === key) : null;
+      if (entry) await this.openHistory(entry);
     }
 
     lifecycleItems(node, id, snapshot, cap, project, openedFrom) {
-      for (const [label, reason, action] of [
-        ["Restart with settings…", cap.restart_reason, () => this.openRestart(id, snapshot, project)],
-        [cap.retirement_pending ? "Retry previous retirement" : "Renew session…", cap.renew_reason,
-          () => this.renew(id, snapshot, project)],
+      for (const [label, icon, reason, action, shortcut] of [
+        ["Restart with settings…", "debug-restart", cap.restart_reason, () => this.openRestart(id, snapshot, project), "restart-terminal"],
+        ...(!cap.retirement_pending && cap.backend === "desktop" ? [
+          ["Fork session…", "git-branch", cap.renew_reason, () => this.renew(id, snapshot, project, "fork"), "fork-terminal"],
+        ] : []),
+        [cap.retirement_pending ? "Retry closing the previous session" : "Start fresh…", "refresh", cap.renew_reason,
+          () => this.renew(id, snapshot, project), cap.retirement_pending ? "" : "at-start-fresh"],
       ]) {
-        const button = this.button(label, () => {
+        const button = this.menuButton(label, icon, () => {
           if (this.selection === openedFrom && this.at.project === project && !reason && cap.token) void action();
-        });
+        }, shortcut);
         if (reason || !cap.token) {
           button.setAttribute("aria-disabled", "true");
-          button.title = reason || "The assigned coordinator could not be verified";
+          button.title = reason || "The request's agent session could not be verified";
           button.setAttribute("aria-description", button.title);
         }
         node.append(button);
@@ -1095,10 +1377,10 @@
         if (!this.current(selection)) return null;
         const cap = snapshot.lifecycle;
         if (snapshot.id !== id || !cap || cap.token !== called.token || cap[`${action}_reason`]) {
-          this.message(cap?.[`${action}_reason`] || "The coordinator changed. Refresh and reopen Terminal.");
+          this.message(cap?.[`${action}_reason`] || "The request's agent changed. Open the menu again.");
           return null;
         }
-        return {selection, cap, binding: snapshot.binding ?? null};
+        return {selection, cap, binding: snapshot.binding ?? null, snapshot};
       } catch (error) {
         if (this.current(selection)) this.message(error.message);
         return null;
@@ -1124,7 +1406,7 @@
       }
       const {id, project} = target.selection;
       const checked = await this.checkCapability(id, target.cap, project, "restart", target.selection);
-      if (!checked || this.restartTarget !== target) return "The coordinator changed or is no longer available for restart.";
+      if (!checked || this.restartTarget !== target) return "The request's agent changed or can no longer be restarted.";
       const [model, effort, extra] = modelName.trim().split(/\s+/);
       if (model && (!effort || extra)) return "Choose a supported model and reasoning effort.";
       const fields = model ? {model: `${target.cap.provider}:${model}`, effort} : {};
@@ -1135,15 +1417,19 @@
       } catch (error) { return error.message; }
     }
 
-    async renew(id, snapshot, project = this.at.project) {
+    async renew(id, snapshot, project = this.at.project, action = "renew") {
       const checked = await this.checkCapability(id, snapshot.lifecycle, project, "renew");
-      if (!checked) return;
+      if (!checked || this.transition) return;
       const {selection, cap} = checked;
-      if (!cap.retirement_pending && !await uiConfirm("Renew this task's coordinator? The old conversation will become read-only history.")) return;
-      if (!await this.checkCapability(id, cap, project, "renew", selection)) return;
-      try {
-        await this.mutate("renew", {lifecycle_token: cap.token, retry_retirement: cap.retirement_pending}, selection, checked.binding);
-      } catch (_) { /* transition notice already describes the error */ }
+      if (cap.retirement_pending) {
+        return this.mutate("renew", {lifecycle_token: cap.token, retry_retirement: true}, selection, checked.binding);
+      }
+      this.entry = null;
+      this.requestNumber++;
+      this.draftStore.replaceSession(this.draft, action + ":" + cap.token);
+      if (action === "renew" && !this.draft.markdownPromptDraft) this.draft.hasDraft = false;
+      this.apply(checked.snapshot, true);
+      this.$("history-prompt").focus();
     }
 
     async openHistory(entry, legacy = false) {
@@ -1286,7 +1572,7 @@
             this.entry = null;
             this.snapshot = null;
             this.clear();
-            this.message("Standalone transcript is no longer authorized.", ["Retry", () => void this.read()]);
+            this.message("This transcript is no longer available.", ["Retry", () => void this.read()]);
           } else {
             this.message(error.message, ["Retry", () => void this.readHistory(mode)]);
             this.app.updateHistoryThinkingIndicator();
@@ -1386,7 +1672,7 @@
         const result = await response.json();
         if (response.ok && result.delivery === "confirmed" && result.prompt_submitted === true) return {state: "confirmed"};
         if (response.ok && result.delivery === "failed" && result.prompt_submitted === false) {
-          return {state: "failed", message: "The coordinator did not accept this message. Check the terminal before trying again."};
+          return {state: "failed", message: "The agent did not accept this message. Check the transcript before trying again."};
         }
         if ([400, 401, 403, 404, 409, 422].includes(response.status) && typeof result.detail === "string") {
           return {state: "failed", message: result.detail};

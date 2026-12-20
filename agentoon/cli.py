@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from agentoon.complexity import SourceMetrics
-from agentoon.config import CONFIG, Scope
+from agentoon.config import CONFIG, Config, Scope
 from agentoon.deck import Deck
 from agentoon.digestion import Digester
 from agentoon.responses import Plan
@@ -16,6 +16,17 @@ from agentoon.workspace import GOAL, REQUESTS, Workspace
 
 
 class CommandLine:
+    @staticmethod
+    def version() -> str:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            return version("agentoon")
+        except PackageNotFoundError:
+            import tomllib
+
+            return tomllib.loads(Path(__file__).parents[1].joinpath("pyproject.toml").read_text())["project"]["version"]
+
     @staticmethod
     def add_routing(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
         parser.add_argument("--model", required=required, help="Project model as provider:ID")
@@ -27,14 +38,25 @@ class CommandLine:
         trace.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
                            help="Log API prompts to stderr (temporary files for deck). With show, preview locally.")
         parser = argparse.ArgumentParser(prog="agentoon", parents=[trace])
+        parser.add_argument("--version", action="version", version=f"agentoon {CommandLine.version()}")
         parser.add_argument("--root", type=Path, default=Path.cwd(), help="Target project root")
         commands = parser.add_subparsers(dest="action", required=True)
+        commands.add_parser("migrate-storage", help="Move idle project metadata to .oo, retaining originals")
         commands.add_parser("init", help="Create project configuration and memory")
         register = commands.add_parser("termdeck", help="Initialize if needed and register this project in TermDeck")
         register.add_argument("--port", type=int)
         desktop = commands.add_parser("desktop", help="Serve the Agentoon desktop on loopback in the foreground")
         desktop.add_argument("--port", type=int, default=8550)
         desktop.add_argument("--root", type=Path, default=argparse.SUPPRESS, help="Target project root")
+        desktop.add_argument("--with-dreamer", action="store_true", help="Schedule dreams for this project")
+        service = commands.add_parser("service", help="Manage the per-user desktop and Dreamer at login")
+        actions = service.add_subparsers(dest="operation", required=True)
+        install = actions.add_parser("install", help="Start the desktop at login for an initialized project")
+        install.add_argument("--root", type=Path, default=argparse.SUPPRESS, help="Target project root")
+        install.add_argument("--port", type=int, default=8550)
+        install.add_argument("--no-dreamer", action="store_true", help="Run without scheduled model calls")
+        for action in ("start", "stop", "status", "restart", "uninstall"):
+            actions.add_parser(action)
         deck = commands.add_parser("deck", parents=[trace], help="Run a grouped task from a TermDeck terminal")
         deck.add_argument("name")
         CommandLine.add_routing(deck, required=True)
@@ -49,7 +71,12 @@ class CommandLine:
         digest = commands.add_parser("digest", parents=[trace], help="Consolidate changed short-term notes")
         digest.add_argument("folder", nargs="?", type=Path, help="Limit to one project-relative scope")
         digest.add_argument("--due", action="store_true", help="Apply idle, daily and maximum interval triggers")
-        commands.add_parser("watch", parents=[trace], help="Check scheduled digestion every minute in the foreground")
+        watch = commands.add_parser("watch", parents=[trace], help="Check scheduled digestion every minute in the foreground")
+        dream = commands.add_parser("dream", parents=[trace], help="Consolidate one bounded batch of changed domains")
+        dream.add_argument("--preview", action="store_true", help="Show domain sizes and routing without a model or writes")
+        dream.add_argument("--due", action="store_true", help="Respect scheduled triggers")
+        for command in (digest, watch, dream):
+            command.add_argument("--skip-legacy-tasks", action="store_true", help="Leave legacy tasks/ notes untouched")
         commands.add_parser("map", help="Refresh and print the project overview without digestion")
         tasks = commands.add_parser("requests", aliases=["tasks"], help="List open and completed requests as JSON")
         tasks.add_argument("--owner", help="Only this domain's tasks, or . for project tasks")
@@ -85,7 +112,7 @@ class CommandLine:
                 create.add_argument("--description", help="Action and subject for tabs and map (one line, up to "
                                                           "120 characters; required for nested tasks)")
                 create.add_argument("--requirements", default="", help="Additional Markdown requirements")
-                create.add_argument("--kind", choices=("task", "domain", "code", "ops", "reader"))
+                create.add_argument("--kind", choices=("task", "domain", "code", "ops", "reader", "ux", "browser"))
                 create.add_argument("goal", help="Goal text, or - to read from stdin")
                 create.add_argument("--package", dest="packages", action="append")
         for action in ("show", "run", "resume", "follow-up"):
@@ -169,6 +196,15 @@ class CommandLine:
 
     @staticmethod
     def execute(options: argparse.Namespace) -> None:
+        if options.action == "service":
+            from agentoon.service import DesktopService
+
+            service = DesktopService()
+            if options.operation == "install":
+                service.install(options.root, options.port, options.no_dreamer)
+            else:
+                service.manage(options.operation)
+            return
         if options.action == "prompts":
             from agentoon.instructions import Instructions
 
@@ -181,19 +217,27 @@ class CommandLine:
             print(Instructions.directory)
             return
         if options.action == "init":
-            Workspace.initialize(options.root)
+            Workspace.initialize(options.root, portable=True)
             return
         if options.action == "termdeck":
-            if not (options.root / CONFIG).exists():
-                Workspace.initialize(options.root)
+            if not Config.path(options.root).exists():
+                Workspace.initialize(options.root, portable=True)
             print(asyncio.run(Deck(options.root, options.port).register()))
             return
         if options.action == "desktop":
             from agentoon.desktop.core import Desktop
 
-            Desktop.serve(options.root, options.port)
+            Desktop.serve(options.root, options.port, with_dreamer=options.with_dreamer)
             return
         project = Workspace(options.root, verbose=getattr(options, "verbose", False))
+        if options.action == "migrate-storage":
+            from agentoon.migrate import Migration
+            from agentoon.desktop.core import Desktop
+            from termdeck.config import TermdeckConfig
+
+            TermdeckConfig.DATA_DIR = Desktop.state_path()
+            print(f"Original files retained at {Migration(project).run()}")
+            return
         if options.action == "memory-stats":
             print(json.dumps(Digester(project).statistics(), ensure_ascii=False))
             return
@@ -223,12 +267,21 @@ class CommandLine:
             metrics = SourceMetrics.measure(folder)
             print(f"lines={metrics.lines} functions={metrics.functions} max_ccn={metrics.max_ccn}")
             return
+        if options.action == "dream":
+            from agentoon.dream import Dreamer
+
+            dreamer = Dreamer(Digester(project, skip_legacy_tasks=options.skip_legacy_tasks))
+            if options.preview:
+                print(json.dumps(dreamer.preview(), indent=2))
+            else:
+                asyncio.run(dreamer.run(options.due))
+            return
         if options.action == "watch":
-            asyncio.run(Digester(project).watch())
+            asyncio.run(Digester(project, skip_legacy_tasks=options.skip_legacy_tasks).watch())
             return
         if options.action == "digest":
             folder = project.checked(options.folder) if options.folder else None
-            asyncio.run(Digester(project).run(options.due, folder))
+            asyncio.run(Digester(project, skip_legacy_tasks=options.skip_legacy_tasks).run(options.due, folder))
             return
         if options.action == "package":
             scope = Scope(agents=options.agents)

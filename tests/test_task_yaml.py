@@ -79,7 +79,7 @@ class TaskYamlTest(unittest.TestCase):
         self.assertEqual((plan.size, plan.points, plan.priority, plan.impact), ("M", None, 3, 3))
         self.assertEqual(plan.sections(body), ("Goal", "Notes"))
         self.assertEqual(self.project.context(folder).goal, "Goal")
-        self.assertIn("task.yaml", self.project.context(folder).memory)
+        self.assertIn("[Request requirements]\nNotes", self.project.context(folder).memory)
 
     def test_invalid_yaml_and_symlinks(self) -> None:
         folder = self.legacy()

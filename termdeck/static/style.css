@@ -139,8 +139,11 @@ body:not(.vscode-mode) #sidebar { color: var(--sidebar-text-color); --text: var(
 #terminal-search-inline { margin: 0 4px 6px; animation: td-search-drop .14s ease-out; }
 #terminal-search-inline .terminal-search-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px; }
 @keyframes td-search-drop { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
-#terminal-search-inline .terminal-search-scope { border-color: var(--border); background: var(--panel2); color: var(--text); }
-#terminal-search-inline .terminal-search-scope:hover { border-color: var(--active-border); background: var(--active-bg); color: var(--accent); }
+#terminal-search-inline .terminal-search-scope { display: inline-flex; gap: 2px; align-items: center; justify-content: center; width: calc(26px * var(--ui-scale)); height: calc(24px * var(--ui-scale)); border-color: var(--border); border-radius: 6px; background: var(--panel2); color: var(--text); }
+#terminal-search-inline .terminal-search-scope .codicon-chevron-down { font-size: calc(7px * var(--ui-scale)); }
+#terminal-search-inline .terminal-search-scope:is(:hover, :focus-visible, [aria-expanded="true"]) { border-color: var(--active-border); background: var(--active-bg); color: var(--accent); }
+#context-menu .terminal-search-scope-choice { width: 100%; border: 0; background: transparent; text-align: left; font-family: inherit; }
+#context-menu .terminal-search-scope-choice:is(:hover, :focus-visible, [aria-checked="true"]) { background: var(--active-bg); color: var(--accent); }
 #terminal-search-input { flex: 1; min-width: 0; height: 26px; margin: 0; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); padding: 5px 8px; font-size: var(--tree-font-size); font-family: Menlo, monospace; outline: none; }
 #terminal-search-input::placeholder { color: var(--dim); opacity: 1; }
 #terminal-search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--active-border); }
@@ -1616,14 +1619,17 @@ body.mobile-touch-layout .file-editor-tab-pin, body.mobile-touch-layout .file-ed
    edge because the editor's own scrollbar lives there and a button on top of it eats the drag. Markdown
    is only present for Markdown files, so the row's width -- and which button wears which rounded corner
    -- follows a class set where the row is rendered rather than a guess in a selector. */
-#file-tabs-notebook, #file-tabs-markdown { top: var(--files-tab-row-height); right: var(--editor-scrollbar-inset); border-bottom: 1px solid var(--border); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.24); }
+/* See-through so the editor text under the row stays readable; only the icons and a faint backing on
+   hover or when on mark the buttons. */
+#file-tabs-notebook, #file-tabs-markdown { top: var(--files-tab-row-height); right: var(--editor-scrollbar-inset); border: 0; background: transparent; box-shadow: none; }
 #file-tabs-actions.with-markdown #file-tabs-markdown { right: calc(var(--editor-scrollbar-inset) + var(--files-tab-row-height)); }
-#file-tabs-notebook { border-right: 1px solid var(--border); border-radius: 0 0 5px 0; }
+#file-tabs-notebook { border-radius: 0 0 5px 0; }
 #file-tabs-actions:not(.with-markdown) #file-tabs-notebook { border-radius: 0 0 5px 5px; }
 #file-tabs-markdown { border-radius: 0 0 0 5px; }
 #file-tabs-markdown.hidden { display: none; }
-#file-tabs-notebook:hover, #file-tabs-more:hover, #file-tabs-markdown:hover { color: var(--text); background: var(--panel2); }
-#file-tabs-notebook.on, #file-tabs-markdown.on { color: var(--accent); background: var(--active-bg); }
+#file-tabs-more:hover { color: var(--text); background: var(--panel2); }
+#file-tabs-notebook:hover, #file-tabs-markdown:hover { color: var(--text); background: color-mix(in srgb, var(--panel2) 45%, transparent); }
+#file-tabs-notebook.on, #file-tabs-markdown.on { color: var(--accent); background: transparent; }
 #file-tabs-notebook .codicon, #file-tabs-markdown .codicon { font-size: calc(var(--files-tab-font-size) + 3px); }
 #markdown-file-view { position: absolute; inset: 0; overflow: auto; padding: 18px 28px 40px; background: var(--term-bg); color: var(--text); font-size: var(--code-font-size); line-height: 1.6; }
 #markdown-file-view.hidden { display: none; }
@@ -1640,6 +1646,14 @@ body.mobile-touch-layout .file-editor-tab-pin, body.mobile-touch-layout .file-ed
    to paint over it. */
 #file-unavailable { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; background: var(--term-bg); color: var(--dim); text-align: center; }
 #file-unavailable.hidden { display: none; }
+/* Covers the editor and the reading view at once while the next file loads, so the previous file is
+   never shown under the new tab. The spinner fades in late, so a quick switch is a blank frame rather
+   than a flashing spinner. */
+#file-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 4px; background: var(--term-bg); color: var(--dim); font: var(--ui-font-size) Menlo, monospace; }
+#file-loading > * { opacity: 0; animation: td-file-loading-in 120ms ease-out 150ms forwards; }
+#file-loading .terminal-search-spinner { animation: td-file-loading-in 120ms ease-out 150ms forwards, termdeck-report-spin 0.8s linear infinite; }
+#file-loading.hidden { display: none; }
+@keyframes td-file-loading-in { to { opacity: 1; } }
 #file-unavailable .codicon { font-size: 26px; color: var(--term-yellow, #d8ae00); }
 #file-unavailable-title { color: var(--text); font-size: calc(var(--ui-font-size) + 2px); word-break: break-all; }
 #file-unavailable-detail { max-width: 60ch; }

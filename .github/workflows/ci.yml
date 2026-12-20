@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify package versions
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python packaging/verify_release.py --tag "$GITHUB_REF_NAME" --npm
+          else
+            python packaging/verify_release.py --npm
+          fi
+      - name: Build and inspect Python artifacts
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+          python packaging/verify_release.py --dist dist
+      - name: Pack and inspect npm artifact
+        run: |
+          node --check npm/bin/agentoon.js
+          mkdir npm-dist
+          npm pack --ignore-scripts ./npm --pack-destination npm-dist
+          python packaging/verify_release.py --npm-tarball npm-dist/*.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: python-dist
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-dist
+          path: npm-dist/
+          if-no-files-found: error
+
+  wheel-smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: python-dist
+          path: dist
+      - name: Install and exercise the wheel outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/agentoon-wheel"
+          python="$RUNNER_TEMP/agentoon-wheel/bin/python"
+          "$python" -m pip install dist/*.whl
+          "$python" -m pip check
+          wheel=$(basename dist/*.whl)
+          version=${wheel#agentoon-}
+          version=${version%-py3-none-any.whl}
+          cd "$RUNNER_TEMP"
+          "$python" -c 'import agentoon.desktop.core, termdeck.server; from importlib.metadata import version; print(version("agentoon"))'
+          test "$("$RUNNER_TEMP/agentoon-wheel/bin/agentoon" --version)" = "agentoon $version"
+          "$RUNNER_TEMP/agentoon-wheel/bin/agentoon" --help
+          "$RUNNER_TEMP/agentoon-wheel/bin/agentoon" desktop --help

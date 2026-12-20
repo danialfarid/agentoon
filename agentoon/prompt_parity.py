@@ -1,5 +1,6 @@
 import asyncio
 import difflib
+import json
 import os
 import re
 from pathlib import Path
@@ -8,7 +9,8 @@ from typing import Any
 
 from aiohttp import web
 
-from agentoon.config import Provider
+from agentoon.code_tools import CodeTools
+from agentoon.config import Kind, Provider
 from agentoon.instructions import Instructions
 from agentoon.permission_prompt import PermissionPrompt
 from agentoon.providers import Providers
@@ -25,7 +27,7 @@ class LocalCapture(PromptTrace):
             self.first = await request.json()
         return web.json_response({"error": {"type": "invalid_request_error", "message": "Local preview"}}, status=400)
 
-    async def capture(self, cwd: Path, flags: list[str]) -> dict[str, Any]:
+    async def capture(self, cwd: Path, flags: list[str], kind: Kind | None = None) -> dict[str, Any]:
         async with self.listen(False) as url:
             env = os.environ.copy()
             if self.provider == "codex":
@@ -35,8 +37,12 @@ class LocalCapture(PromptTrace):
             else:
                 env.update(ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY="local-preview",
                            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+                isolation = ["--disable-slash-commands", "--strict-mcp-config", "--tools", ""]
+                if kind:
+                    env.update(CodeTools.desktop_claude_environment(False))
+                    isolation = CodeTools.desktop_claude_arguments(kind, [])
                 command = ["claude", "-p", "--no-session-persistence", "--setting-sources", "",
-                           "--disable-slash-commands", "--strict-mcp-config", "--tools", "", "--model", "sonnet", *flags]
+                           *isolation, "--model", "sonnet", *flags]
             process = await asyncio.create_subprocess_exec(*command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
                                                            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
             try:
@@ -74,6 +80,22 @@ class PromptParity:
             raise ValueError("Claude returned no system prompt")
         return base.strip(), ""
 
+    @staticmethod
+    def payload(data: dict[str, Any]) -> str:
+        # What Claude Code adds around the system prompt for a desktop role: a new tool, a grown description
+        # or a new context block shows up here when the CLI changes.
+        tools = sorted(f"{tool['name']} {len(json.dumps(tool, separators=(',', ':')))}" for tool in data.get("tools", []))
+        context = []
+        for message in data["messages"]:
+            blocks = message["content"] if isinstance(message["content"], list) else [{"type": "text", "text": message["content"]}]
+            for block in blocks:
+                text = block.get("text") or ""
+                if message["role"] == "system" or text.startswith("<system-reminder>"):
+                    label = re.findall(r"(?m)^#{1,2} .+$", text) or [line for line in text.splitlines()
+                                                                      if line.strip() and not line.startswith("<")][:1]
+                    context.append(f"{message['role']}: {', '.join(label)[:120]}")
+        return "\n".join(["Tools (name, bytes): " + (", ".join(tools) or "none"), "Context blocks: " + ("; ".join(context) or "none")])
+
     @classmethod
     async def snapshot(cls, root: Path, provider: Provider) -> str:
         with TemporaryDirectory(prefix="agentoon-parity-") as scratch:
@@ -100,6 +122,10 @@ class PromptParity:
                 else:
                     sections.append(f"Same as {seen[permission or base]}." if seen[permission or base] != mode
                                     else "No separate permission block.")
+            if provider == "claude":
+                sections.append("## Desktop roles (print mode)")
+                for role, kind in (("expert", "domain"), ("reader", "reader"), ("coder", "code")):
+                    sections.extend([f"### {role}", cls.payload(await LocalCapture(provider).capture(cwd, [], kind))])
             sections.extend(["## Agentoon replacement", Instructions.read("worker"),
                              Instructions.read(provider, root=root), Instructions.read("permissions", root=root)])
             for mode in PermissionPrompt.flags[provider]:

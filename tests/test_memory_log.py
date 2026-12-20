@@ -162,7 +162,6 @@ def test_mocked_compact_digest_late_and_context_stats(tmp_path: Path, monkeypatc
     import asyncio
     import json
     from agentoon.digestion import Digester
-    from agentoon.memory_git import MemoryGit
     from agentoon.memory_stats import MemoryStats
     from agentoon.providers import Providers
     workspace = make_workspace(tmp_path)
@@ -177,9 +176,7 @@ def test_mocked_compact_digest_late_and_context_stats(tmp_path: Path, monkeypatc
         calls.append(["digest"])
         workspace.append_memory(tmp_path, "late digest")
         return json.dumps({"remaining": "", "knowledge": "confirmed"})
-    commits: list[list[str]] = []
     monkeypatch.setattr(Providers, "direct", provider)
-    monkeypatch.setattr(MemoryGit, "commit", lambda path, changed, name: commits.append(changed))
     history = MemoryStats(workspace, tmp_path)
     captured = workspace.memory_log(tmp_path).snapshot()
     assert asyncio.run(digester.compact(tmp_path, captured.text, history, captured))
@@ -188,7 +185,7 @@ def test_mocked_compact_digest_late_and_context_stats(tmp_path: Path, monkeypatc
     assert workspace.read(tmp_path / ".oo" / "memory.md") == "late digest"
     assert workspace.notes([tmp_path], ("memory.md",)).endswith("late digest")
     assert MemoryStats(workspace, tmp_path).summary()["characters"] == len("late digest")
-    assert commits == [["knowledge.md"]]
+    assert workspace.read(tmp_path / ".oo" / "knowledge.md") == "confirmed"
 
 
 def test_parallel_competing_publishers(tmp_path: Path) -> None:
@@ -276,7 +273,7 @@ def test_legacy_paths_context_and_stats(tmp_path: Path) -> None:
     log = workspace.memory_log(tmp_path)
     log.publish(log.snapshot(), "legacy summary")
     workspace.append_memory(tmp_path, "new")
-    assert workspace.notes([tmp_path], ("memory.md",)) == "[mem-st.md]\nlegacy summary\nnew"
+    assert workspace.notes([tmp_path], ("memory.md",)) == "[Project memory]\nlegacy summary\nnew"
     assert MemoryStats(workspace, tmp_path).summary()["characters"] == len("legacy summary\nnew")
     assert not (tmp_path / ".oo" / "memory.md").exists()
 

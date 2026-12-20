@@ -15,7 +15,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException
 
 from agentoon.compaction import Compaction
-from agentoon.config import CONFIG
+from agentoon.config import CONFIG, Config
 from agentoon.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ class Desktop:
     )
 
     @classmethod
-    def serve(cls, root: Path, port: int) -> None:
+    def serve(cls, root: Path, port: int, *, with_dreamer: bool = False) -> None:
         root = root.expanduser().resolve()
         cls.require_project(root)
         state = cls.state_path()
@@ -52,6 +52,10 @@ class Desktop:
             if server.manager is None:
                 raise RuntimeError(f"Desktop state needs recovery: {state}. Restore an isolated backup with the server stopped.")
             server.desktop_project = server.manager.registry.add_project(root)["name"]
+            if with_dreamer and project.config.dream:
+                from agentoon.desktop.dream_schedule import DreamSchedule
+
+                server.desktop_dreamer = DreamSchedule(root)
             project_path = quote(server.desktop_project, safe="")
             print(f"Agentoon desktop: http://{cls.HOST}:{port}/p/{project_path}", flush=True)
             Compaction(project).start_scan()
@@ -124,8 +128,8 @@ class Desktop:
     def require_project(root: Path) -> None:
         if not root.is_dir():
             raise FileNotFoundError(f"Project directory is missing: {root}")
-        if not (root / CONFIG).is_file():
-            raise ValueError(f"No {CONFIG} in {root}. Run `agentoon --root {shlex.quote(str(root))} init` first.")
+        if not Config.path(root).is_file():
+            raise ValueError(f"No .oo/settings.toml or {CONFIG} in {root}. Run `agentoon --root {shlex.quote(str(root))} init` first.")
 
     @classmethod
     def project_root(cls, server: TermdeckServer, project: str) -> Path:
@@ -160,6 +164,10 @@ class Desktop:
 
     @classmethod
     def install(cls, app: FastAPI, server: TermdeckServer) -> None:
+        from agentoon.desktop.catalog import DesktopCatalog
+        from termdeck.config import TermdeckConfig
+
+        server.desktop_catalog = DesktopCatalog(server, TermdeckConfig.PORT)
         for name in cls.PLUGINS:
             qualified = f"{__package__}.{name}"
             if find_spec(qualified) is not None:

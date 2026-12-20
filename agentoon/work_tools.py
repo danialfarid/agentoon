@@ -97,7 +97,7 @@ class Question(Schema):
 
     @classmethod
     def load(cls, project: Workspace, folder: Path) -> "Question | None":
-        path = project.checked(folder.relative_to(project.root) / cls.filename)
+        path = project.checked(project.runtime(folder).relative_to(project.root) / cls.filename)
         try:
             question = cls.model_validate_json(project.read(path))
         except FileNotFoundError:
@@ -134,7 +134,7 @@ class QuestionStore:
         self.desktop: bool = bool(os.environ.get("AGENTOON_DESKTOP_PORT")) if desktop is None else desktop
         self.project: Workspace = project
         self.task: Path = task
-        self.relative: Path = task.relative_to(project.root)
+        self.relative: Path = project.runtime(task).relative_to(project.root)
 
     def path(self, name: str) -> Path:
         return self.project.checked(self.relative / name)
@@ -393,19 +393,22 @@ class WorkTools:
                            recommendation=recommendation, blocking=blocking)
         if self.interactive and os.environ.get("AGENTOON_DESKTOP_PORT"):
             self.publish_numbered(request)
+            if self.project.is_request(self.folder) and self.completion is None:
+                return f"#{request.number}"
         elif self.completion:
             _, round_number = self.completion.active(self.project, self.folder)
             self.completion.publish(self.project, self.folder, round_number, {"question": request.model_dump_json()})
         else:
-            target = self.project.checked(self.folder.relative_to(self.project.root) / Question.filename)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.folder) as stage:
+            target = self.project.checked(self.project.runtime(self.folder, True).relative_to(self.project.root) / Question.filename)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent) as stage:
                 stage.write(request.model_dump_json())
                 stage.flush()
                 try:
                     os.link(stage.name, target)
                 except FileExistsError as error:
                     raise ValueError("An unanswered question already exists") from error
-        instruction = "End this turn silently and await the user's answer." if blocking else "Continue independent work."
+        instruction = ("End this turn with the single word `Waiting` and await the user's answer." if blocking
+                       else "Continue independent work.")
         return f"Question #{request.number}. {instruction}" if request.number else instruction
 
     def publish_numbered(self, request: Question) -> None:
@@ -461,7 +464,7 @@ class WorkTools:
                     impact: int | None = None, size: Size | None = None, eta_date: CalendarDate | None = None) -> str:
         if scope == "domain" and self.kind != "domain":
             raise ValueError("Domain notes require an owning domain worker")
-        if not (self.folder / GOAL).is_file():
+        if not self.project.record(self.folder) and not (self.folder / GOAL).is_file():
             raise ValueError("Expected a task")
         if points is not None or impact is not None or size is not None or eta_date is not None:
             self.estimate(points, impact, size=size, eta_date=eta_date, fill_only=True)
@@ -476,7 +479,7 @@ class WorkTools:
     def estimate(self, points: float | None, impact: int | None, *, fill_only: bool,
                  size: Size | None = None, eta_date: CalendarDate | None = None,
                  specified: set[str] | None = None) -> None:
-        with self.project.checked(self.folder.relative_to(self.project.root) / ".state.lock").open("a") as lock:
+        with self.project.checked(self.project.runtime(self.folder, True).relative_to(self.project.root) / ".state.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             current, body = self.project.task_description(self.folder)
             if not current:
@@ -514,10 +517,11 @@ class WorkTools:
             raise ValueError("Only tasks and domain owners can record notes")
         if not text.strip():
             raise ValueError("Supply a decision or lesson")
-        return self.update_work(memory=text.splitlines(), scope="domain" if self.kind == "domain" else "task")
+        return self.update_work(memory=text.splitlines(), scope="task")
 
     def list_domains(self, path: str = ".", depth: int | None = None, search: str = "") -> str:
-        return self.project.outline(self.project.package(path), depth, search, tasks=False)
+        domain = self.project.package(path.removeprefix("/") or ".")
+        return self.project.outline(domain, depth, search, tasks=False)
 
     def list_tasks(self, task_id: str = "", depth: int | None = None, search: str = "") -> str:
         start = self.project.task(task_id) if task_id else self.folder

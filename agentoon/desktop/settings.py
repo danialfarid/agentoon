@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import ConfigDict, Field, ValidationError
 
-from agentoon.config import CONFIG, Schema
+from agentoon.config import CONFIG, Config, Schema
 from agentoon.desktop import core
 from agentoon.instructions import Instructions
 from agentoon.task_description import DESCRIPTION, TICKET
@@ -269,7 +269,7 @@ class FolderPicker:
         if not choice:
             return {"cancelled": True}
         path = SettingsStore.directory(Path(choice))
-        configured = kind == "project" and SettingsStore.file(path / CONFIG)
+        configured = kind == "project" and SettingsStore.file(Config.path(path))
         if configured:
             Workspace(path, termdeck_port=workspace.termdeck_port)
         token = secrets.token_hex(16)
@@ -299,10 +299,10 @@ class FolderPicker:
         self.preflight(path)
         SettingsStore.directory(path / ".agentoon", missing=True)
         SettingsStore.file(path / "coding-standards.md")
-        if not (path / CONFIG).exists():
+        if not Config.path(path).exists():
             if not initialize:
                 raise ValueError("Confirm initialization before adding this project")
-            Workspace.initialize(path)
+            Workspace.initialize(path, portable=True)
         from agentoon.compaction import Compaction
 
         project = Workspace(path, termdeck_port=workspace.termdeck_port)
@@ -385,7 +385,7 @@ class SettingsRoutes:
         store = SettingsStore(workspace.root)
         action = request.url.path.rsplit("/", 1)[-1]
         try:
-            SettingsStore.file(workspace.root / CONFIG)
+            SettingsStore.file(Config.path(workspace.root))
             if request.method == "GET":
                 if action == "folders":
                     return self.picker.browse(workspace, request.query_params.get("path", ""))

@@ -1,4 +1,6 @@
 import hashlib
+import json
+import shutil
 import re
 from pathlib import Path
 from string import Template
@@ -15,7 +17,8 @@ class Instructions:
 
     @staticmethod
     def path(root: Path, filename: str) -> Path:
-        path = root / ".agentoon" / "prompts" / filename
+        base = ".oo" if (root / ".oo/settings.toml").is_file() else ".agentoon"
+        path = root / base / "prompts" / filename
         if (path.resolve() != path or path.is_symlink()
                 or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))):
             raise ValueError("Expected a project prompt file without links")
@@ -73,13 +76,32 @@ class Instructions:
     @staticmethod
     def design_skills() -> str:
         paths: list[str] = []
+        claude = Path.home() / ".claude"
+        settings = claude / "settings.json"
+        manifest = claude / "plugins/installed_plugins.json"
+        plugin = "frontend-design@claude-plugins-official"
+        if settings.is_file() and manifest.is_file() and json.loads(settings.read_text()).get("enabledPlugins", {}).get(plugin):
+            for entry in json.loads(manifest.read_text())["plugins"].get(plugin, []):
+                if entry["scope"] == "user":
+                    skill = Path(entry["installPath"]) / "skills/frontend-design/SKILL.md"
+                    if skill.is_file():
+                        paths.append(str(skill))
+                        break
         for name in ("frontend-design", "web-design-guidelines"):
             for home in (".agents", ".codex", ".claude"):
                 path = Path.home() / home / "skills" / name / "SKILL.md"
                 if path.is_file():
                     paths.append(str(path))
                     break
-        return "Available UI skills (read on demand)\n" + "\n".join(paths) if paths else ""
+        return "Available UI skills (read on demand)\n" + "\n".join(dict.fromkeys(paths)) if paths else ""
+
+    @staticmethod
+    def browser_tools(root: Path) -> str:
+        candidates = [root / "node_modules/.bin/playwright", *sorted(root.glob(".venv*/bin/playwright"))]
+        if command := shutil.which("playwright"):
+            candidates.append(Path(command))
+        paths = [str(path) for path in candidates if path.is_file()]
+        return "Local Playwright commands\n" + "\n".join(dict.fromkeys(paths)) if paths else ""
 
     @staticmethod
     def join(*blocks: str) -> str:

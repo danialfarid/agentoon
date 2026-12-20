@@ -330,8 +330,8 @@ Object.assign(TermdeckApp.prototype, {
     }
     for (const worktree of this.availableWorktreeSections()) {
       const worktreeId = String(worktree.id);
-      this.setWorktreeSectionCollapsed(worktreeId, false);
-      this.setWorktreeClosedExpanded(worktreeId, true);
+      if (this.worktreeSectionCollapsed(worktreeId)) this.setWorktreeSectionCollapsed(worktreeId, false);
+      if (!this.worktreeClosedExpanded(worktreeId)) this.setWorktreeClosedExpanded(worktreeId, true);
     }
   },
 
@@ -376,20 +376,35 @@ Object.assign(TermdeckApp.prototype, {
       return;
     }
     if (this.terminalSearchAbort) this.terminalSearchAbort.abort();
-    this.terminalSearchAbort = new AbortController();
-    this.terminalTitleSearchResults = this.matchingTerminalTitleSearchResults(query);
+    const titleOnly = this.terminalSearchScope === "title";
+    const includeOperations = this.terminalSearchScope === "tools";
+    const request = titleOnly ? null : new AbortController();
+    this.terminalSearchAbort = request;
+    this.historySearchResults = [];
+    this.terminalTitleSearchResults = this.matchingTerminalTitleSearchResults(query, titleOnly);
     this.terminalSearchMatches = new Map(this.terminalTitleSearchResults.map((result) => [result.open_session_id, {
       count: 1, snippets: [{ line: "name", text: result.title, kind: "name" }],
     }]));
+    const queryLowercase = query.toLocaleLowerCase();
+    const titleTerms = queryLowercase.split(/\s+/);
     this.terminalSearchClosedMatches = new Map(this.closedSessions
-      .filter((session) => [session.title, session.session_id, session.agent_session_id]
-        .some((value) => String(value || "").toLocaleLowerCase().includes(query.toLocaleLowerCase())))
+      .filter((session) => titleOnly
+        ? titleTerms.every((term) => String(session.title || "").toLocaleLowerCase().includes(term))
+        : [session.title, session.session_id, session.agent_session_id]
+          .some((value) => String(value || "").toLocaleLowerCase().includes(queryLowercase)))
       .map((session) => [session.session_id, { count: 1, snippets: [{ line: "name", text: session.title, kind: "name" }] }]));
     this.filterTerminalSearchMatchesToGroup();
     this.expandGlobalTerminalSearchClosedSections();
     this.renderList();
-    this.$("session-list")?.querySelector(".terminal-id-match")?.scrollIntoView({ block: "nearest" });
+    if (!titleOnly) this.$("session-list")?.querySelector(".terminal-id-match")?.scrollIntoView({ block: "nearest" });
     const searchingSummary = this.$("terminal-search-summary");
+    if (preserveInputFocus) requestAnimationFrame(() => this.$("terminal-search-input")?.focus());
+    if (titleOnly) {
+      const count = this.terminalSearchMatches.size + this.terminalSearchClosedMatches.size;
+      if (searchingSummary) searchingSummary.textContent = count
+        ? `${count} tab title match${count === 1 ? "" : "es"}` : "no tab title matches";
+      return;
+    }
     if (searchingSummary) {
       searchingSummary.textContent = "searching…";
       const spinner = document.createElement("span");
@@ -397,28 +412,20 @@ Object.assign(TermdeckApp.prototype, {
       spinner.setAttribute("aria-hidden", "true");
       searchingSummary.prepend(spinner);
     }
-    if (preserveInputFocus) requestAnimationFrame(() => this.$("terminal-search-input")?.focus());
     try {
-      const historyParams = new URLSearchParams({ q: query, include_operations: String(this.historySearchOperations) });
-      const requests = [fetch(`/api/history-search?${historyParams}`, { signal: this.terminalSearchAbort.signal })];
-      if (this.historySearchOperations) {
+      const historyParams = new URLSearchParams({ q: query, include_operations: String(includeOperations) });
+      const requests = [fetch(`/api/history-search?${historyParams}`, { signal: request.signal })];
+      if (includeOperations) {
         const liveParams = new URLSearchParams({ q: query });
-        requests.push(fetch(`/api/terminal-search?${liveParams}`, { signal: this.terminalSearchAbort.signal }));
+        requests.push(fetch(`/api/terminal-search?${liveParams}`, { signal: request.signal }));
       }
       const [historyResponse, liveResponse] = await Promise.all(requests);
       if (!historyResponse.ok) throw new Error(await historyResponse.text());
       if (liveResponse && !liveResponse.ok) throw new Error(await liveResponse.text());
       const liveResults = liveResponse ? await liveResponse.json() : [];
       const historyPayload = await historyResponse.json();
+      if (request.signal.aborted || this.terminalSearchText.trim() !== query) return;
       this.historySearchResults = Array.isArray(historyPayload.results) ? historyPayload.results : [];
-      if (this.terminalSearchText.trim() !== query) return;
-      this.terminalSearchMatches = new Map(this.terminalTitleSearchResults.map((result) => [result.open_session_id, {
-        count: 1, snippets: [{ line: "name", text: result.title, kind: "name" }],
-      }]));
-      this.terminalSearchClosedMatches = new Map(this.closedSessions
-        .filter((session) => [session.title, session.session_id, session.agent_session_id]
-        .some((value) => String(value || "").toLocaleLowerCase().includes(query.toLocaleLowerCase())))
-        .map((session) => [session.session_id, { count: 1, snippets: [{ line: "name", text: session.title, kind: "name" }] }]));
       for (const result of liveResults) this.mergeTerminalSearchMatch(this.terminalSearchMatches, result.session_id, result);
       for (const result of this.historySearchResults) {
         const openSessionId = result.open_session_id || result.parent_open_session_id;
@@ -432,7 +439,7 @@ Object.assign(TermdeckApp.prototype, {
       const matchCount = [...this.terminalSearchMatches.values(), ...this.terminalSearchClosedMatches.values()]
         .reduce((sum, result) => sum + Number(result.count || 0), 0);
       const indexing = historyPayload.indexing ? " · indexing history" : "";
-      const scope = this.historySearchOperations ? "all output" : "conversation";
+      const scope = includeOperations ? "with tool calls" : "conversation";
       this.renderList();
       const summary = this.$("terminal-search-summary");
       if (summary) summary.textContent = terminalCount
@@ -440,7 +447,7 @@ Object.assign(TermdeckApp.prototype, {
         : `no ${scope} matches${indexing}`;
       if (preserveInputFocus) requestAnimationFrame(() => this.$("terminal-search-input")?.focus());
     } catch (error) {
-      if (error.name === "AbortError") return;
+      if (request.signal.aborted || this.terminalSearchText.trim() !== query || error.name === "AbortError") return;
       this.historySearchResults = [];
       this.renderList();
       const summary = this.$("terminal-search-summary");
@@ -452,12 +459,12 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
-  matchingTerminalTitleSearchResults(query) {
+  matchingTerminalTitleSearchResults(query, titleOnly = false) {
     const terms = String(query || "").toLocaleLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) return [];
     return this.sessions.flatMap((session) => {
       const title = this.titlePresentation(session).text;
-      const candidates = [title, session.title, session.cli_title, session.agent_session_id, session.session_id]
+      const candidates = (titleOnly ? [title] : [title, session.title, session.cli_title, session.agent_session_id, session.session_id])
         .filter(Boolean).map((value) => String(value).toLocaleLowerCase());
       if (!terms.every((term) => candidates.some((value) => value.includes(term)))) return [];
       return [{ terminal_title_match: true, open_session_id: session.session_id, title, status: "open", count: 1 }];
@@ -641,7 +648,8 @@ Object.assign(TermdeckApp.prototype, {
     context.textContent = "loading history context…";
     try {
       const params = new URLSearchParams({ source: result.source_path, line: String(lineNo), radius: "4",
-        q: this.$("terminal-search-input").value, include_operations: String(this.historySearchOperations) });
+        q: this.$("terminal-search-input")?.value ?? this.terminalSearchText,
+        include_operations: String(this.terminalSearchScope === "tools") });
       const response = await fetch(`/api/history-context?${params}`);
       if (!response.ok) throw new Error("history context unavailable");
       const payload = await response.json();
@@ -4442,9 +4450,11 @@ Object.assign(TermdeckApp.prototype, {
     }
     const terminalSearchButton = this.$("project-terminal-search-btn");
     if (terminalSearchButton) {
-      terminalSearchButton.title = this.touchMobileLayoutEnabled() ? "Search terminal names and output" :
-        this.shortcutTitle("Search terminal names and output", "open-terminal-search");
-      terminalSearchButton.setAttribute("aria-label", terminalSearchButton.title);
+      const searchOpen = this.agentoonDesktop && terminalSearchButton.getAttribute("aria-expanded") === "true";
+      const searchLabel = this.agentoonDesktop ? (searchOpen ? "Close request search" : "Search requests") : "Search terminal names and output";
+      terminalSearchButton.title = searchOpen || this.touchMobileLayoutEnabled() ? searchLabel :
+        this.shortcutTitle(searchLabel, "open-terminal-search");
+      terminalSearchButton.setAttribute("aria-label", this.agentoonDesktop ? searchLabel : terminalSearchButton.title);
     }
     if (!this.touchMobileLayoutEnabled()) {
       for (const id of ["view-project", "view-search", "view-git"]) {
@@ -5225,6 +5235,11 @@ Object.assign(TermdeckApp.prototype, {
       ? closedSessions.filter((session) => this.terminalSearchClosedMatches.has(session.session_id))
       : closedSessions;
     if (search && !matchingClosed.length) return;
+    if (search && this.terminalSearchScope === "title") {
+      const query = search.toLocaleLowerCase();
+      const exactTitle = (session) => Number(String(session.title || "").toLocaleLowerCase() === query);
+      matchingClosed.sort((left, right) => exactTitle(right) - exactTitle(left));
+    }
     const header = document.createElement("div");
     header.className = "side-section-label side-section-header collapsible-section-header closed-header";
     header.dataset.worktreeId = worktreeId;
@@ -5242,8 +5257,8 @@ Object.assign(TermdeckApp.prototype, {
     };
     list.appendChild(header);
     if (!expanded) return;
-    const visibleClosedLimit = search && !this.terminalSearchGroupId
-      ? CLOSED_SESSIONS_MAX_DISPLAY : Math.min(this.closedDisplayLimit, CLOSED_SESSIONS_MAX_DISPLAY);
+    const stateKey = this.projectStateKeyFor(worktreeId);
+    const visibleClosedLimit = this.closedDisplayLimits.get(stateKey) || CLOSED_SESSIONS_INITIAL_DISPLAY;
     const visibleClosed = matchingClosed.slice(0, visibleClosedLimit);
     for (const c of visibleClosed) {
       const item = document.createElement("div");
@@ -5296,14 +5311,14 @@ Object.assign(TermdeckApp.prototype, {
     if (matchingClosed.length > visibleClosed.length && visibleClosed.length < CLOSED_SESSIONS_MAX_DISPLAY) {
       const loadMore = document.createElement("button");
       loadMore.className = "closed-load-more";
-      loadMore.textContent = `load more (${Math.min(
-        CLOSED_SESSIONS_MAX_DISPLAY - visibleClosed.length,
-        matchingClosed.length - visibleClosed.length)})`;
+      const nextCount = Math.min(CLOSED_SESSIONS_INITIAL_DISPLAY, CLOSED_SESSIONS_MAX_DISPLAY - visibleClosed.length,
+        matchingClosed.length - visibleClosed.length);
+      loadMore.textContent = `load ${nextCount} more`;
       loadMore.title = "Show more recently closed terminals";
       loadMore.onclick = (event) => {
         event.stopPropagation();
-        this.closedDisplayLimit = Math.min(
-          CLOSED_SESSIONS_MAX_DISPLAY, this.closedDisplayLimit + CLOSED_SESSIONS_INITIAL_DISPLAY);
+        this.closedDisplayLimits.set(stateKey, Math.min(
+          CLOSED_SESSIONS_MAX_DISPLAY, visibleClosedLimit + CLOSED_SESSIONS_INITIAL_DISPLAY));
         this.renderList();
       };
       list.appendChild(loadMore);

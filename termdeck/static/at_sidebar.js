@@ -3,7 +3,7 @@
 
   class TaskTree {
     static managed(item) {
-      return item.extra?.execution_only || ["code", "reader", "ops"].includes(item.extra?.kind ?? item.kind);
+      return item.extra?.execution_only || ["code", "reader", "ops", "ux", "browser"].includes(item.extra?.kind ?? item.kind);
     }
 
     static active(item, own) {
@@ -34,6 +34,7 @@
       this.activity = new TaskActivity(this.items, view.observed);
       this.keepOpen = new Set();
       this.query = view.search.value.trim().toLowerCase();
+      view.requestSearch.sync(this.query);
       const eligible = new Set(at.items.filter(item => view.focus || TaskTree.managed(item)
         || TaskTree.matches(item, domain)).map(item => item.id));
       for (const id of this.order) {
@@ -48,13 +49,13 @@
         const item = this.items.get(id);
         const row = polling ? view.rows.get(id) : null;
         if (row?.node.isConnected) {
-          const editing = row.creator.childElementCount || row.row.contains(document.activeElement);
+          const editing = row.creator.childElementCount ||
+            (item.status !== "done" && row.row.contains(document.activeElement));
           if (editing) this.markPath(id, this.visible);
-          if (!this.query && (editing || id === at.selected)) this.markPath(id, this.keepOpen);
+          if (!this.query && editing) this.markPath(id, this.keepOpen);
         }
         if (active && !this.working.has(id)) continue;
-        if (this.query && ![item.title, id, item.summary, item.notes, item.tags]
-          .some(text => text?.toLowerCase().includes(this.query))) continue;
+        if (this.query && !view.requestSearch.matches(item, this.query)) continue;
         this.markPath(id, this.visible);
       }
       for (const [id, parent] of this.parents) {
@@ -78,8 +79,9 @@
     }
 
     partition(item) {
+      if (item.status === "done") return "done";
       if (this.working.has(item.id)) return "open";
-      return item.status === "done" || item.status === "backlog" ? item.status : "open";
+      return item.status === "backlog" ? "backlog" : "open";
     }
 
     blockedReason(item) {
@@ -169,6 +171,91 @@
     }
   }
 
+  class RequestUsage {
+    static ttl = 15000;
+    static count(value) { return Number.isFinite(value) ? value.toLocaleString() : "—"; }
+    static compact(value) {
+      return Number.isFinite(value) ? new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 1}).format(value) : "—";
+    }
+    static cost(value) {
+      if (!Number.isFinite(value)) return "Unavailable";
+      if (value > 0 && value < .0001) return "<$0.0001";
+      return value.toLocaleString("en-US", {style: "currency", currency: "USD", maximumFractionDigits: value < 1 ? 4 : 2});
+    }
+
+    constructor() { this.entries = new Map(); }
+
+    get(project, id) {
+      const key = JSON.stringify([project, id]);
+      const now = Date.now();
+      const previous = this.entries.get(key);
+      if (previous && previous.expires > now) return previous.promise;
+      for (const [cachedKey, entry] of this.entries) if (entry.expires <= now) this.entries.delete(cachedKey);
+      const entry = {expires: Infinity};
+      const query = new URLSearchParams({project, id});
+      entry.promise = fetch(`/api/at/request-usage?${query}`, {
+        headers: {Accept: "application/json"}, cache: "no-store", signal: AbortSignal.timeout(15000),
+      }).then(async response => {
+        if (!response.ok) throw new Error("Usage unavailable");
+        const data = await response.json();
+        if (data?.id !== id || !Array.isArray(data.models)) throw new Error("Usage unavailable");
+        if (!["empty", "unavailable"].includes(data.coverage) && !Number.isFinite(data.total_tokens)) throw new Error("Usage unavailable");
+        return data;
+      }).catch(() => null).then(data => {
+        entry.expires = Date.now() + (data ? RequestUsage.ttl : 3000);
+        return data;
+      });
+      this.entries.set(key, entry);
+      return entry.promise;
+    }
+
+    static summary(data) {
+      if (!data || data.coverage === "unavailable") return "Usage unavailable";
+      if (data.coverage === "empty") return "No recorded usage";
+      const prefix = data.coverage === "partial" ? "Partial · " : "";
+      const value = data.cost_usd;
+      const cost = !Number.isFinite(value) ? "Cost n/a" : value > 0 && value < .0001 ? "<$.0001"
+        : "$" + value.toFixed(value > 0 && value < .01 ? 4 : 2).replace(/^0(?=\.)/, "");
+      return `${prefix}${this.compact(data.total_tokens)} ${cost}`;
+    }
+
+    static breakdown(data) {
+      const body = UI.element("div", "at-request-usage-details");
+      if (!data || data.coverage === "unavailable") {
+        body.textContent = data ? "Usage unavailable for this request." : "Usage unavailable. Reopen Info to retry.";
+        return body;
+      }
+      if (data.coverage === "empty") {
+        body.textContent = "No recorded usage for this request.";
+        return body;
+      }
+      if (data.coverage === "partial") body.append(UI.element("p", "at-request-usage-coverage", "Partial coverage. Totals and estimates reflect available session records."));
+      else if (data.coverage === "complete") body.append(UI.element("p", "at-request-usage-note", "Complete coverage."));
+      const table = UI.element("table", "at-request-usage-table");
+      const header = table.createTHead().insertRow();
+      for (const label of ["Model", "Input", "Cached input", "Output", "Total", "Est. USD"]) {
+        const cell = UI.element("th", "", label);
+        cell.scope = "col";
+        header.append(cell);
+      }
+      const rows = table.createTBody();
+      for (const model of [...data.models, {...data, model: "Total"}]) {
+        const row = rows.insertRow();
+        const label = UI.element("th", "", model.model || "Unknown model");
+        label.scope = "row";
+        row.append(label);
+        for (const value of [model.input_tokens, model.cached_input_tokens, model.output_tokens, model.total_tokens]) {
+          row.insertCell().textContent = this.count(value);
+        }
+        row.insertCell().textContent = this.cost(model.cost_usd);
+      }
+      const scroll = UI.element("div", "at-request-usage-scroll");
+      scroll.append(table);
+      body.append(scroll, UI.element("p", "at-request-usage-note", "Input includes cached input. Total = input + output. Estimated USD across this request’s sessions."));
+      return body;
+    }
+  }
+
   class SidebarPopup {
     constructor(view) {
       this.view = view;
@@ -183,7 +270,9 @@
       if (!this.panel) return;
       this.terminalObserver?.disconnect();
       this.terminalObserver = null;
-      this.terminalMenu = null;
+      this.terminalMenu = this.historyMenu = this.sessionHost = null;
+      this.taskRow = null;
+      this.moveMenu = null;
       this.submenu?.close();
       this.resize.disconnect();
       this.panel.remove();
@@ -196,7 +285,8 @@
     position() {
       if (!this.panel) return;
       const bounds = this.panel.getBoundingClientRect();
-      this.panel.style.left = Math.max(6, Math.min(this.x, innerWidth - bounds.width - 6)) + "px";
+      const left = this.anchor === this.view.projectAdd ? this.anchor.getBoundingClientRect().right - bounds.width : this.x;
+      this.panel.style.left = Math.max(6, Math.min(left, innerWidth - bounds.width - 6)) + "px";
       this.panel.style.top = Math.max(6, Math.min(this.y, innerHeight - bounds.height - 6)) + "px";
       this.submenu?.position();
     }
@@ -220,9 +310,11 @@
 
     keydown(event) {
       event.stopPropagation();
+      if (this.view.shortcut(event)) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       const nested = event.target.closest(".context-submenu-menu");
       const buttons = [...(nested || this.panel).querySelectorAll("button:enabled")]
-        .filter(button => button.closest(".context-submenu-menu") === nested && button.getClientRects().length);
+        .filter(button => button.closest(".context-submenu-menu") === nested && button.getClientRects().length && button.getAttribute("aria-disabled") !== "true");
       const index = buttons.indexOf(document.activeElement);
       const trigger = event.target.closest(".context-submenu > button");
       if (event.key === "ArrowRight" && trigger) trigger.click();
@@ -270,9 +362,10 @@
 
     adds(anchor) {
       if (!this.open(anchor)) return;
+      this.panel.classList.add("at-task-menu", "at-add-menu");
       const settings = this.view.at.settings;
-      this.option("Project", "repo", () => settings?.add?.("project"));
-      const domain = this.option("Domain folder", "folder", () => settings?.add?.("domain"));
+      this.option("Add project…", "repo", () => settings?.add?.("project"));
+      const domain = this.option("Add domain…", "folder", () => settings?.add?.("domain"));
       domain.disabled = !this.view.project;
       this.position();
       this.panel.querySelector("button:enabled")?.focus({preventScroll: true});
@@ -280,47 +373,66 @@
 
     task(row, event) {
       const {id, item, more} = row;
-      const {app, tickets, project} = this.view.at;
+      const {app, tickets} = this.view.at;
       const panel = this.open(more, event);
       if (!panel) return;
       panel.classList.add("at-task-menu");
+      this.taskRow = row;
+      if (!this.view.picked.has(id)) this.view.clearPicked();
+      const ids = this.view.targetIds(row);
       const open = item.status !== "done";
       const interactive = item.extra?.interactive !== false;
-      const writable = project && !app?.readOnlyMode && (app?.projectSlug == null || app.projectSlug === project);
-      this.option("Open in a new tab", "link-external", () => this.view.openTab(id));
-      if (writable) {
-        if (open && tickets?.markDone) {
-          this.option("Mark done", "check", () => tickets.markDone(id));
+      const writable = this.view.writable();
+      if (ids.length > 1) {
+        panel.append(UI.element("div", "at-request-info", `${ids.length} requests selected`));
+        if (writable && tickets?.markDone) this.option("Mark selected done…", "check", () => tickets.markDone(ids), this.panel, "close-item");
+        this.option("Clear selection", "close", () => this.view.clearPicked());
+        this.position();
+        panel.querySelector("button:enabled")?.focus({preventScroll: true});
+        return;
+      }
+      if (row.kind.isConnected) panel.append(UI.element("div", "at-request-info", row.kind.title));
+      this.option("Request info", "info", () => this.view.showInfo(row), panel, "session-info");
+      this.option("Open in new tab", "link-external", () => this.view.openTab(id), panel, "open-terminal-new-tab");
+      this.option("Copy request ID", "copy", () => app?.copyTextToClipboard?.(id, "Request ID copied"));
+      if (writable && open) {
+        this.separator();
+        if (interactive && tickets?.create) this.option("New child request", "add", () => this.view.create(id, row.creator));
+        if (this.view.canRename(row)) this.option("Rename request…", "edit", () => this.view.rename(row), panel, "rename-terminal");
+        // Estimates belong to scheduling: offered only while "Show task scheduling" is on.
+        if (tickets?.edit && !this.view.statsHidden) this.option("Edit estimates…", "calendar", () => tickets.edit(id, more));
+        if (tickets?.status || this.view.canMove(row)) {
+          this.moveMenu = new TaskSubmenu(this, "Move / status", "arrow-swap", () => this.statusOptions(row), "open-move-menu");
         }
-        if (open && tickets?.status) {
-          if (item.status === "backlog") this.option("Move to active", "arrow-up", () => tickets.status(id, "in_progress"));
-          else this.option("Move to backlog", "arrow-down", () => tickets.status(id, "backlog"));
-        }
-        if (open && interactive && tickets?.create) this.option("New child request", "add", () => this.view.create(id, row.creator));
-        if (open && !item.eta_date && tickets?.edit) this.option("Set end date", "calendar", () => {
-          const date = tickets.edit(id, more)?.querySelector("input[type=date]");
-          date?.focus();
-          date?.showPicker?.();
-        });
-        if (open && tickets?.status) {
-          new TaskSubmenu(this, "Status", "pulse", () => this.statusOptions(row));
-        }
+        if (tickets?.markDone) this.option("Mark done", "check", () => tickets.markDone(id), panel, "close-item");
       }
       this.terminal(id);
+      const running = this.view.runningIn(id);
+      if (writable && tickets?.stopAll && running.length) {
+        this.separator();
+        const stop = this.option(`Stop ${running.length} running…`, "debug-stop", () => tickets.stopAll(id, running), panel, "at-stop-all");
+        stop.title = "Stop the running sessions of this request and its children. Their history and status stay.";
+        stop.classList.add("at-stop-all");
+      }
       panel.onscroll = () => this.submenu?.position();
       this.position();
       panel.querySelector("button:enabled")?.focus({preventScroll: true});
     }
 
+    // Session actions: Restart / Fork / Start fresh / Stop on the first level, copies and export in "Session",
+    // closed sessions in "Earlier sessions". They arrive once the request's session snapshot is read.
     terminal(id) {
       const {sessions, project} = this.view.at;
       if (!sessions?.menu) return;
-      const actions = sessions.menu(id);
-      if (!actions) return;
       const panel = this.panel;
-      this.terminalObserver = new MutationObserver(() => this.syncTerminal(panel, project, actions));
-      this.terminalObserver.observe(actions, {childList: true, subtree: true, attributeFilter: ["hidden", "aria-hidden", "style", "class"]});
-      this.syncTerminal(panel, project, actions);
+      this.sessionHost = UI.element("div", "at-session-menu at-session-first");
+      this.sessionHost.addEventListener("click", event => {
+        if (event.target.closest('button:enabled:not([aria-disabled="true"])') && !event.target.closest(".context-submenu")) this.close();
+      });
+      const stop = panel.querySelector(".at-stop-all");
+      panel.insertBefore(this.sessionHost, stop?.previousElementSibling || null);
+      const actions = sessions.menu(id, parts => this.syncSession(panel, project, parts));
+      if (!actions) this.sessionHost.remove();
     }
 
     static visibleAction(button, actions) {
@@ -332,28 +444,42 @@
       return true;
     }
 
-    syncTerminal(panel, project, actions) {
-      if (panel !== this.panel || !panel.isConnected || this.view.at.project !== project) return;
-      const available = [...actions.querySelectorAll("button")].some(button => SidebarPopup.visibleAction(button, actions));
-      if (available && !this.terminalMenu) {
-        this.terminalMenu = new TaskSubmenu(this, "Terminal", "terminal", () => actions);
-      } else if (!available && this.terminalMenu) {
-        const focused = this.terminalMenu.wrapper.contains(document.activeElement);
-        this.terminalMenu.close();
-        this.terminalMenu.wrapper.remove();
-        this.terminalMenu = null;
-        if (focused) panel.querySelector("button:enabled")?.focus();
+    syncSession(panel, project, {lifecycle, native, history}) {
+      if (panel !== this.panel || !panel.isConnected || this.view.at.project !== project || !this.sessionHost) return;
+      const focused = this.sessionHost.contains(document.activeElement);
+      for (const menu of [this.terminalMenu, this.historyMenu]) menu?.close();
+      this.terminalMenu = this.historyMenu = null;
+      const host = this.sessionHost;
+      host.replaceChildren();
+      const visible = node => [...node.querySelectorAll("button")].some(button => SidebarPopup.visibleAction(button, node));
+      if (visible(lifecycle) || visible(native) || visible(history)) host.append(UI.element("div", "at-menu-separator"));
+      for (const button of lifecycle.querySelectorAll(":scope > button")) {
+        button.classList.add("context-item");
+        host.append(button);
       }
+      if (visible(native)) {
+        this.terminalMenu = new TaskSubmenu(this, "Session", "terminal", () => native);
+        host.append(this.terminalMenu.wrapper);
+      }
+      if (visible(history)) {
+        this.historyMenu = new TaskSubmenu(this, "Earlier sessions", "history", () => history);
+        host.append(this.historyMenu.wrapper);
+      }
+      if (focused) host.querySelector("button:enabled")?.focus();
+      this.position();
     }
 
     statusOptions(row) {
       const list = UI.element("div");
-      for (const [status, label] of Object.entries({
-        in_progress: "In progress", blocked: "Blocked",
-      })) {
-        if (row.item.status === "backlog" && status === "in_progress") continue;
-        const option = this.option(label, null, () => void this.setStatus(row, status), list);
-        if (row.item.status === status) option.setAttribute("aria-current", "true");
+      if (this.view.canMove(row)) this.option("Top of section", "arrow-up", () => this.view.moveToTop(row), list, "move-active-to-top");
+      if (this.view.at.tickets?.status) for (const [status, label, icon] of [
+        ["in_progress", "Active", "play"], ["backlog", "Backlog", "list-unordered"], ["blocked", "Blocked…", "circle-slash"],
+      ]) {
+        const option = this.option(label, icon, () => void this.setStatus(row, status), list);
+        if (row.item.status === status) {
+          option.setAttribute("aria-current", "true");
+          option.disabled = status !== "blocked";
+        }
       }
       return list;
     }
@@ -367,12 +493,15 @@
       return tickets?.status?.(row.id, status, reason.trim());
     }
 
-    option(label, icon, action, parent = this.panel) {
+    separator() { this.panel.append(UI.element("div", "at-menu-separator")); }
+
+    option(label, icon, action, parent = this.panel, shortcut) {
       const button = UI.button(label, icon, () => {
         this.close(true);
         action();
       }, "context-item");
       button.append(UI.element("span", "at-option-label", label));
+      this.view.hint(button, shortcut);
       button.onpointermove = () => {
         if (parent === this.panel) this.submenu?.close();
       };
@@ -382,7 +511,7 @@
   }
 
   class TaskSubmenu {
-    constructor(popup, label, icon, content) {
+    constructor(popup, label, icon, content, shortcut) {
       this.popup = popup;
       this.content = content;
       this.wrapper = UI.element("div", "context-submenu");
@@ -391,7 +520,9 @@
       this.trigger.setAttribute("aria-expanded", "false");
       const arrow = UI.icon("chevron-right");
       arrow.classList.add("context-submenu-arrow");
-      this.trigger.append(label, arrow);
+      this.trigger.append(UI.element("span", "at-option-label", label));
+      popup.view.hint(this.trigger, shortcut);
+      this.trigger.append(arrow);
       this.menu = UI.element("div", "context-submenu-menu");
       this.menu.tabIndex = -1;
       this.menu.onclick = event => {
@@ -545,20 +676,20 @@
   }
 
   class TaskFold {
-    static labels = {backlog: "Backlog", done: "Done"};
+    static labels = {open: "Active", backlog: "Backlog", done: "Done"};
 
-    constructor(view, kind) {
+    constructor(view, parent, kind) {
       this.view = view;
       this.kind = kind;
-      this.expanded = false;
+      this.expanded = view.savedFolds.get(JSON.stringify([parent, kind])) ?? (kind === "open");
       this.button = UI.button("", "chevron-right", () => this.toggle(), "at-fold-toggle at-" + kind + "-toggle");
       this.text = document.createTextNode("");
       this.button.append(this.text);
       this.button.onkeydown = event => this.keydown(event);
     }
 
-    update(items) {
-      this.first = items[0].id;
+    update(items, section) {
+      this.first = items[0]?.id;
       const label = TaskFold.labels[this.kind] + " (" + items.length + ")";
       if (this.text.data !== label) {
         this.text.data = this.button.title = label;
@@ -567,16 +698,44 @@
       if (items.some(item => this.view.model.keepOpen.has(item.id))) this.expanded = true;
       this.open = !!this.view.model.query || this.expanded;
       this.button.setAttribute("aria-expanded", String(this.open));
-      this.button.disabled = !!this.view.model.query;
-      return this.button;
+      this.button.disabled = !items.length || !!this.view.model.query;
+    }
+
+    section() {
+      if (!this.header) {
+        this.header = UI.element("div", "at-request-section");
+        if (this.kind !== "done") {
+          const status = this.kind === "open" ? "active" : "backlog";
+          this.creator = UI.element("div", "at-creator");
+          this.add = UI.button("New request in " + TaskFold.labels[this.kind], "add", () => {
+            this.expanded = true;
+            this.view.saveExpansion();
+            this.view.render();
+            this.view.create(this.view.focus, this.creator, status);
+          });
+          if (this.kind === "open") this.add.title = this.view.at.app?.shortcutTitle?.(this.add.title, "new-terminal") || this.add.title;
+          this.header.append(this.add);
+        }
+      }
+      if (this.button.parentElement !== this.header) this.header.prepend(this.button);
+      if (this.add) {
+        const parent = this.view.model.items.get(this.view.focus);
+        this.add.hidden = !!parent && (parent.extra?.interactive === false || parent.status === "done");
+        this.add.disabled = !this.view.at.tickets?.create || !!this.view.at.app?.readOnlyMode;
+        this.creator.hidden = !this.open || this.add.hidden || this.add.disabled;
+        return [this.header, this.creator];
+      }
+      return [this.header];
     }
 
     toggle() {
       this.expanded = !this.expanded;
+      this.view.saveExpansion();
       this.view.render();
     }
 
     keydown(event) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key === "ArrowRight") {
         if (this.open) this.view.rows.get(this.first)?.title.focus();
         else this.toggle();
@@ -588,9 +747,56 @@
     }
   }
 
-  class TaskRow {
-    static kinds = {code: ["code", "Coder request"], reader: ["book", "Reader request"], ops: ["tools", "DevOps request"]};
+  class RequestIdentity {
+    static kinds = {
+      task: ["expert", "Project expert"], domain: ["expert", "Domain expert"],
+      code: ["code", "Coder request"], reader: ["reader", "Reader request"], ops: ["ops", "DevOps request"],
+      ux: ["paintcan", "UX request"], browser: ["browser", "Browser request"],
+    };
 
+    static shapes = {
+      expert: `<circle cx="10.8" cy="6.3" r="5"/>
+        <path d="M3 19.8v-3.4c0-3.3 2.4-4.9 5.2-5.3 1.9 1.2 4.3 1.2 6.3 0 1.1.3 2.1.8 3 1.4M3 19.8l2.1 1M6.6 17.6v4.1c2.3.6 4.6.8 6.9.6"/>
+        <path d="m18 13 1.5 3.3 3.6.4-2.7 2.4.7 3.5-3.1-1.8-3.1 1.8.7-3.5-2.7-2.4 3.6-.4z"/>`,
+      reader: `<rect x="1.6" y="8" width="9.4" height="9" rx="2.6"/><rect x="13" y="8" width="9.4" height="9" rx="2.6"/>
+        <path d="M11 11.8h2M1.6 10.4 4.4 3.5H7m15.4 6.9-2.8-6.9H17"/>`,
+      code: `<rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><path d="m6.5 9 4 3-4 3m7 0h5"/>`,
+      browser: `<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>`,
+      ops: `<path d="M9 2h6l.6 3 2 1 2.6-1.3 2.8 4.8-2.3 1.9v1.2l2.3 1.9-2.8 4.8-2.6-1.3-2 1-.6 3H9l-.6-3-2-1-2.6 1.3L1 14.5l2.3-1.9v-1.2L1 9.5l2.8-4.8L6.4 6l2-1z"/><circle cx="12" cy="12" r="4.4"/>`,
+    };
+
+    static describe(item) {
+      const extra = item.extra;
+      const domains = extra?.packages?.length ? extra.packages : [extra?.owner].filter(Boolean);
+      const scope = domains.filter(domain => domain !== ".").join(", ");
+      const kind = extra?.kind ?? item.kind;
+      const role = kind === "task" && (item.parent_id || (extra?.owner && extra.owner !== ".")) ? "domain" : kind || "request";
+      const [glyph, label] = this.kinds[role] || ["tasklist", "Request"];
+      const description = [label, scope, extra?.agent_model, extra?.agent_effort].filter(Boolean).join(" · ");
+      return {role, glyph, scope, description};
+    }
+
+    static icon(node, identity) {
+      if (node.dataset.role !== identity.role) {
+        if (node.dataset.glyph) node.classList.remove("codicon", "codicon-" + node.dataset.glyph);
+        node.dataset.role = identity.role;
+        node.dataset.glyph = identity.glyph;
+        const shape = this.shapes[identity.glyph];
+        if (shape) {
+          node.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${shape}</svg>`;
+        } else {
+          node.replaceChildren();
+          node.classList.add("codicon", "codicon-" + identity.glyph);
+        }
+      }
+      node.title = identity.description;
+      node.setAttribute("aria-label", identity.description);
+    }
+  }
+  window.ATRequestIdentity = RequestIdentity;
+  window.ATRequestUsage = RequestUsage;
+
+  class TaskRow {
     constructor(view, id) {
       this.view = view;
       this.id = id;
@@ -598,8 +804,6 @@
       this.row = UI.element("div", "at-row session-item");
       this.row.dataset.taskId = id;
       this.creator = UI.element("div", "at-creator");
-      this.dot = UI.element("span", "status-dot");
-      this.dot.setAttribute("aria-hidden", "true");
       this.stack = UI.element("div", "agent-stack");
       this.stack.dataset.parentId = id;
       this.children = UI.element("div", "agent-stack-children");
@@ -611,39 +815,107 @@
       this.summaryDot.setAttribute("aria-hidden", "true");
       this.names = UI.element("span", "agent-stack-names");
       this.summary.append(this.summaryDot, this.names);
-      const activate = () => {
+      const activate = event => {
+        if (view.pick(id, event)) return;
         const {at} = view;
         const alreadySelected = at.selected === id;
         at.select(id);
         if (alreadySelected && at.sessions?.entry) at.sessions.refreshSelection?.({leaveHistory: true});
-        if (this.collapsed) this.expand();
+        at.app?.collapseMobileSidebarAfterSelection?.();
       };
       this.title = UI.button("", null, activate, "at-task-title session-title");
+      this.domainLabel = UI.element("span", "at-task-domain");
+      this.domainLabel.hidden = true;
       this.text = document.createTextNode("");
-      this.title.append(this.text);
+      this.title.append(this.domainLabel, this.text);
       this.blocked = UI.element("span", "at-blocked codicon codicon-circle-slash");
       this.blocked.setAttribute("role", "img");
-      this.kind = UI.element("span", "at-kind codicon");
+      this.kind = UI.element("span", "at-kind at-role-icon");
       this.kind.setAttribute("role", "img");
+      // The ring on a row whose request (or a child of it) asks something opens that question.
+      this.kind.addEventListener("click", event => {
+        const questions = view.at.questions;
+        if (!this.kind.classList.contains("at-asks") || !questions?.open) return;
+        event.stopPropagation();
+        view.at.select(id);
+        questions.open(id);
+      });
       this.meta = UI.element("div", "at-meta");
       this.add = UI.button("New child request", "add", () => view.create(id, this.creator));
       this.add.classList.add("at-add");
       this.more = UI.button("More actions", "more", () => view.popup.task(this));
       this.more.setAttribute("aria-haspopup", "true");
-      this.row.append(this.dot, this.title, this.meta, this.add, this.more, this.toggle);
+      this.usage = UI.element("span", "at-row-usage");
+      this.usage.id = `at-request-usage-${encodeURIComponent(id)}`;
+      this.title.setAttribute("aria-describedby", this.usage.id);
+      this.row.append(this.toggle, this.kind, this.title, this.meta, this.usage, this.add, this.more);
+      this.row.addEventListener("pointerenter", event => {
+        if (event.pointerType !== "mouse" && (event.pointerType !== "pen" || event.buttons)) return;
+        this.usageHovered = true;
+        this.showUsage();
+      });
+      this.row.addEventListener("pointerleave", () => {
+        this.usageHovered = false;
+        this.showUsage(false);
+      });
+      this.row.addEventListener("focusin", event => {
+        this.usageFocused = view.pointerType !== "touch" && event.target.matches(":focus-visible");
+        this.showUsage(this.usageFocused);
+      });
+      this.row.addEventListener("focusout", event => {
+        if (this.row.contains(event.relatedTarget)) return;
+        this.usageFocused = false;
+        this.showUsage(false);
+      });
       this.node.append(this.row, this.creator);
       this.title.onkeydown = event => this.keydown(event);
       this.row.ondblclick = event => {
-        if (this.onSurface(event)) view.goTo(id);
+        if (this.onSurface(event) && !event.shiftKey && !event.metaKey && !event.ctrlKey) view.goTo(id);
       };
       this.row.oncontextmenu = event => {
         event.preventDefault();
         if (!view.drag.held) view.popup.task(this, event);
       };
       this.row.onpointerdown = event => {
-        if (this.onSurface(event)) view.drag.start(this, event);
+        if (this.onSurface(event) && !event.shiftKey && !event.metaKey && !event.ctrlKey) view.drag.start(this, event);
       };
-      this.row.onclick = event => { if (this.onSurface(event)) activate(); };
+      this.row.onclick = event => { if (this.onSurface(event)) activate(event); };
+    }
+
+    showUsage(load = true) {
+      const visible = !!(this.usageFocused || this.usageHovered);
+      this.row.classList.toggle("at-usage-visible", visible);
+      if (visible) this.positionTooltip();
+      if (load && (this.usageHovered || this.usageFocused)) void this.loadUsage();
+    }
+
+    positionTooltip() {
+      const bounds = this.view.root.parentElement.getBoundingClientRect();
+      this.row.classList.toggle("at-usage-above", this.row.getBoundingClientRect().bottom + this.usage.offsetHeight + 4 > Math.min(bounds.bottom, innerHeight));
+    }
+
+    updateTooltip() {
+      const detail = [this.tooltip, this.usageSummary].filter(Boolean).join("\n");
+      // The overlay shows this on hover and focus; a native tooltip on top of it would say it twice.
+      if (this.title.title) this.row.title = this.title.title = "";
+      if (this.usage.textContent !== detail) this.usage.textContent = detail;
+      if (this.usageFocused || this.usageHovered) this.positionTooltip();
+    }
+
+    async loadUsage() {
+      const {project, usage} = this.view;
+      if (!project || this.usageLoading) return;
+      this.usageLoading = true;
+      if (!this.usageSummary) {
+        this.usageSummary = "Loading usage…";
+        this.updateTooltip();
+      }
+      try {
+        const data = await usage.get(project, this.id);
+        if (this.view.project !== project || this.view.at.project !== project || this.view.rows.get(this.id) !== this) return;
+        this.usageSummary = RequestUsage.summary(data);
+        this.updateTooltip();
+      } finally { this.usageLoading = false; }
     }
 
     onSurface(event) {
@@ -654,6 +926,7 @@
       const {expanded} = this.view;
       if (expanded.has(this.id)) expanded.delete(this.id);
       else expanded.add(this.id);
+      this.view.saveExpansion();
       const fromSummary = this.summary === document.activeElement;
       this.view.render();
       if (fromSummary) this.toggle.focus({preventScroll: true});
@@ -661,6 +934,7 @@
 
     keydown(event) {
       const {key} = event;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (key === "ArrowRight") {
         if (this.collapsed) this.expand();
         else this.children.querySelector(TaskSidebar.navigation)?.focus();
@@ -669,8 +943,9 @@
         else {
           const {model} = this.view;
           const kind = model.partition(this.item);
-          if (!model.query && kind !== "open") this.view.fold(model.parents.get(this.id), kind).button.focus();
-          else this.node.parentElement.closest(".at-branch")?.querySelector(".at-task-title")?.focus();
+          if (!model.query && (kind !== "open" || model.parents.get(this.id) === this.view.focus)) {
+            this.view.fold(model.parents.get(this.id), kind).button.focus();
+          } else this.node.parentElement.closest(".at-branch")?.querySelector(".at-task-title")?.focus();
         }
       } else if (key === "Enter" && event.shiftKey) this.view.goTo(this.id);
       else if (key === "ContextMenu" || (key === "F10" && event.shiftKey)) this.view.popup.task(this);
@@ -690,6 +965,8 @@
         button.setAttribute("aria-expanded", String(!this.collapsed));
         button.setAttribute("aria-label", label);
       }
+      if (hasChildren) this.title.setAttribute("aria-expanded", String(!this.collapsed));
+      else this.title.removeAttribute("aria-expanded");
       if (!hasChildren || (this.collapsed && !open.length)) {
         this.stack.remove();
         this.children.replaceChildren();
@@ -701,11 +978,51 @@
       if (this.collapsed) {
         this.summaryDot.classList.toggle("processing", open.some(child => this.view.activity.work.has(child.id)));
         const names = open.map(item => item.title).join(" · ");
-        if (this.names.textContent !== names) this.names.textContent = names;
+        const counts = this.descendantCounts();
+        const parts = [["working", counts.working, "at-stack-working"], ["waiting on you", counts.waiting, "at-stack-waiting"],
+          ["open", counts.open, ""], ["done", counts.done, ""]].filter(([, count]) => count);
+        const text = parts.map(([word, count]) => count + " " + word).join(" · ");
+        if (this.namesKey !== text) {
+          this.namesKey = text;
+          this.names.replaceChildren(...parts.map(([word, count, className]) =>
+            UI.element("span", ("at-stack-count " + className).trim(), count + " " + word)));
+        }
         this.summary.title = names;
-        this.summary.setAttribute("aria-label", label + ": " + names);
+        this.summary.setAttribute("aria-label", label + ": " + text + ". " + names);
       }
       UI.reconcile(this.stack, [this.rule, this.collapsed ? this.summary : this.children]);
+    }
+
+    // Counts over the whole subtree that is shown, for the summary line of a collapsed parent.
+    descendantCounts() {
+      const {model, activity} = this.view;
+      const waiting = new Set((this.view.at.questions?.rows || []).map(question => question.task_id));
+      const counts = {working: 0, waiting: 0, open: 0, done: 0};
+      const seen = new Set();
+      const stack = [this.id];
+      while (stack.length) {
+        const id = stack.pop();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const {open, backlog, done} = model.branch(id);
+        for (const child of [...open, ...backlog, ...done]) {
+          if (child.status === "done") counts.done++;
+          else {
+            counts.open++;
+            if (activity.work.has(child.id)) counts.working++;
+            if (waiting.has(child.id)) counts.waiting++;
+          }
+          stack.push(child.id);
+        }
+      }
+      return counts;
+    }
+
+    // Unbound and never run: an interactive request with no agent session yet.
+    static notStarted(item, working) {
+      const extra = item.extra;
+      return item.status !== "done" && extra?.interactive !== false && !extra?.coordinator && !extra?.agent_terminal &&
+        !extra?.is_live && !working;
     }
 
     update(item, depth, children) {
@@ -715,22 +1032,30 @@
       this.updateStack(children);
       this.node.classList.toggle("terminal-group", depth === 0);
       if (this.text.data !== title) this.text.data = title;
-      this.title.setAttribute("aria-label", title);
-      const [kindIcon, kindLabel] = TaskRow.kinds[extra?.kind ?? item.kind] || [];
-      if (kindIcon) {
-        this.kind.className = "at-kind codicon codicon-" + kindIcon;
-        this.kind.title = kindLabel;
-        this.kind.setAttribute("aria-label", kindLabel);
-        if (this.kind.previousSibling !== this.title) this.title.after(this.kind);
-      } else this.kind.remove();
+      const identity = RequestIdentity.describe(item);
+      const {scope} = identity;
+      // The domain shows only where it changes: under a parent in the same domain it is noise.
+      const parent = this.view.model.items.get(item.parent_id);
+      const parentScope = parent ? RequestIdentity.describe(parent).scope : this.view.domain === "." ? "" : this.view.domain;
+      const shown = scope && scope !== parentScope ? scope.split(", ").map(path => path.split("/").at(-1)).join(", ") : "";
+      this.domainLabel.hidden = !shown;
+      this.domainLabel.title = shown ? scope : "";
+      const domainPrefix = shown ? shown + " ·" : "";
+      if (this.domainLabel.textContent !== domainPrefix) this.domainLabel.textContent = domainPrefix;
+      this.title.setAttribute("aria-label", [scope, title].filter(Boolean).join(" · "));
+      RequestIdentity.icon(this.kind, identity);
       const reason = this.view.model.blockedReason(item);
       if (reason) {
         this.blocked.title = reason;
         this.blocked.setAttribute("aria-label", reason);
-        if (!this.blocked.parentNode) (kindIcon ? this.kind : this.title).after(this.blocked);
+        if (!this.blocked.parentNode) this.title.after(this.blocked);
       } else this.blocked.remove();
-      this.row.title = this.title.title = [title, status === "blocked" ? reason : status?.replaceAll("_", " "),
-        this.view.activity.work.has(this.id) && "Working", extra?.updates?.[0]?.text].filter(Boolean).join("\n");
+      const working = this.view.activity.work.has(this.id);
+      const notStarted = TaskRow.notStarted(item, working);
+      this.row.classList.toggle("at-not-started", notStarted);
+      this.tooltip = [title, this.kind.title, status === "blocked" ? reason : status?.replaceAll("_", " "),
+        working && "Working", notStarted && "Not started", extra?.updates?.[0]?.text].filter(Boolean).join("\n");
+      this.updateTooltip();
       this.add.hidden = extra?.interactive === false || status === "done";
       this.add.disabled = !at.tickets?.create;
       for (const button of [this.add, this.more]) button.setAttribute("aria-label", button.title + ": " + title);
@@ -739,30 +1064,51 @@
         if (metadata && !metadata.isEqualNode(this.meta.firstChild)) this.meta.replaceChildren(metadata);
       }
       this.select();
+      this.showHit(this.view.requestSearch.hits.get(this.id));
+    }
+
+    // A conversation hit sits under its row: the newest matching line, and the hit count when there are more.
+    showHit(hit) {
+      if (!hit) {
+        this.hit?.remove();
+        return;
+      }
+      if (!this.hit) {
+        this.hit = UI.element("button", "at-search-hit");
+        this.hit.type = "button";
+        this.hit.onclick = event => {
+          event.stopPropagation();
+          void this.view.requestSearch.open(this.id);
+        };
+      }
+      const query = this.view.model.query;
+      if (this.hitShown !== hit || this.hitQuery !== query) {
+        this.hitShown = hit;
+        this.hitQuery = query;
+        const text = UI.element("span", "at-search-hit-text");
+        text.append(...RequestSearch.highlight(hit.match.text, query));
+        const count = hit.count > 1 ? hit.count + " hits" : "";
+        this.hit.replaceChildren(UI.icon("comment"), text, ...(count ? [UI.element("span", "at-search-hit-count", count)] : []));
+        const label = `Open ${this.item.title} at the conversation match: ${text.textContent}${count ? " (" + count + ")" : ""}`;
+        this.hit.setAttribute("aria-label", label);
+        this.hit.title = label;
+      }
+      if (this.hit.previousElementSibling !== this.row) this.row.after(this.hit);
     }
 
     indicators() {
       const {app} = this.view.at;
       const {activity} = this.view;
       const sid = TaskActivity.sessionId(this.item);
-      const attention = !!this.title.querySelector(".at-question-mark") || !!(sid && app?.attentionSessions?.has(sid));
+      const asks = !!this.title.querySelector(".at-question-mark");
+      this.kind.classList.toggle("at-asks", asks);
+      const attention = asks || !!(sid && app?.attentionSessions?.has(sid));
       const processing = !attention && activity.work.has(this.id);
       const unread = !attention && !processing && !!(sid && app?.unreadSessions?.has(sid));
-      const kind = this.item.extra?.agent_kind;
-      const identity = (kind === "codex" || kind === "claude") && app?.terminalIconEnabledForAgent?.(kind)
-        && app.terminalTypeIcon ? kind : null;
-      if (identity !== this.identity) {
-        this.identity = identity;
-        this.provider?.remove();
-        this.provider = identity ? app.terminalTypeIcon({agent_kind: identity}) : null;
-        if (this.provider) this.dot.after(this.provider);
-        this.row.classList.toggle("terminal-icons-hidden", !this.provider?.classList.contains("on"));
-      }
-      this.dot.classList.toggle("attention", attention);
-      this.dot.classList.toggle("processing", processing);
-      this.dot.classList.toggle("unread", unread);
-      this.dot.classList.toggle("idle", !attention && !processing && !unread);
-      this.provider?.classList.toggle("terminal-status-active", processing || unread);
+      this.kind.classList.toggle("attention", attention);
+      this.kind.classList.toggle("processing", processing);
+      this.kind.classList.toggle("unread", unread);
+      this.kind.classList.toggle("idle", !attention && !processing && !unread);
       this.title.classList.toggle("session-title-unread", unread);
       const color = activity.color(this.id);
       if (color !== this.color) {
@@ -774,7 +1120,10 @@
     select() {
       this.indicators();
       const selected = this.view.at.selected === this.id;
+      const picked = this.view.picked.has(this.id);
       this.row.classList.toggle("active", selected);
+      this.row.classList.toggle("at-picked", picked);
+      this.title.setAttribute("aria-pressed", String(picked));
       this.title.setAttribute("aria-current", String(selected));
     }
   }
@@ -859,28 +1208,309 @@
     }
   }
 
+  // ⌘⇧S scopes. "Requests" is the in-browser filter it always was and stays the default. The conversation scopes also
+  // ask TermDeck's transcript index (/api/history-search) and put each hit on the request that owns the session.
+  class RequestSearch {
+    static storageKey = "agentoon.request-search.scope";
+    static debounceMs = 350;
+    static ownersTtl = 15000;
+    static scopes = {
+      requests: {label: "Requests", icon: "list-tree", placeholder: "Search requests",
+        detail: "Search request titles, ids, summaries, notes and tags."},
+      titles: {label: "Titles", icon: "tag", placeholder: "Search request titles",
+        detail: "Search request titles and ids only."},
+      conversation: {label: "Conversations", icon: "comment", placeholder: "Search requests and conversations",
+        detail: "Also search the prompts and replies of each request's sessions, earlier sessions included. Skips tool calls."},
+      tools: {label: "With tool calls", icon: "list-unordered", placeholder: "Search conversations and tool calls",
+        detail: "As Conversations, plus tool calls and their output."},
+    };
+
+    static sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+    static normal(text) { return String(text || "").replace(/\s+/g, " ").trim().toLowerCase(); }
+
+    // The matching line from a word just before the first query term, so a narrow row still shows it, with the term
+    // marked. Tool output arrives JSON-escaped; its \n and \" read as plain text here.
+    static highlight(line, query) {
+      const text = String(line || "").replace(/\\[nrt]/g, " ").replace(/\\"/g, '"').replace(/\s+/g, " ").trim();
+      const lower = text.toLowerCase();
+      const [term, at] = query.split(" ").filter(Boolean).map(word => [word, lower.indexOf(word)])
+        .filter(([, index]) => index >= 0).sort((a, b) => a[1] - b[1])[0] || ["", -1];
+      if (at < 0) return [document.createTextNode(text)];
+      const start = at > 24 ? text.lastIndexOf(" ", at - 12) + 1 : 0;
+      return [document.createTextNode((start ? "…" : "") + text.slice(start, at)),
+        UI.element("mark", "", text.slice(at, at + term.length)), document.createTextNode(text.slice(at + term.length))];
+    }
+
+    static async json(url, signal) {
+      const response = await fetch(url, {headers: {Accept: "application/json"}, cache: "no-store", signal});
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload) throw new Error(typeof payload?.detail === "string" ? payload.detail : `HTTP ${response.status}`);
+      return payload;
+    }
+
+    constructor(view) {
+      this.view = view;
+      this.hits = new Map();
+      this.searched = "";
+      this.timer = 0;
+      this.controller = null;
+      this.owners = null;
+      let saved = null;
+      try { saved = localStorage.getItem(RequestSearch.storageKey); } catch (_) { /* private mode: default scope */ }
+      this.scope = Object.hasOwn(RequestSearch.scopes, saved) ? saved : "requests";
+      this.button = UI.button("", null, () => this.toggleMenu(), "terminal-search-scope at-search-scope");
+      this.button.setAttribute("aria-haspopup", "menu");
+      this.button.setAttribute("aria-controls", "context-menu");
+      this.button.setAttribute("aria-expanded", "false");
+      this.icon = UI.icon("list-tree");
+      this.button.append(this.icon, UI.icon("chevron-down"));
+      view.searchBox.append(this.button);
+      this.status = UI.element("div", "at-search-status");
+      this.status.setAttribute("role", "status");
+      this.status.hidden = true;
+      view.search.addEventListener("keydown", event => {
+        if (event.key === "ArrowDown" && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.toggleMenu();
+        } else if (event.key === "Enter" && this.timer) {
+          clearTimeout(this.timer);
+          this.timer = 0;
+          void this.run();
+        }
+      });
+      this.label();
+    }
+
+    get transcripts() { return this.scope === "conversation" || this.scope === "tools"; }
+
+    label() {
+      const {label, icon, detail, placeholder} = RequestSearch.scopes[this.scope];
+      this.icon.className = "codicon codicon-" + icon;
+      this.button.setAttribute("aria-label", `Search scope: ${label}`);
+      this.button.title = `${label} — ${detail} (⌥↓ from the search field)`;
+      this.view.search.placeholder = placeholder;
+      this.view.search.setAttribute("aria-label", placeholder);
+    }
+
+    toggleMenu() {
+      this.view.at.app?.toggleSearchScopeMenu?.(this.button, RequestSearch.scopes, this.scope, "Request search scope",
+        value => this.pick(value));
+    }
+
+    pick(value) {
+      this.scope = value;
+      try { localStorage.setItem(RequestSearch.storageKey, value); } catch (_) { /* kept for this page only */ }
+      this.label();
+      this.view.search.focus({preventScroll: true});
+      this.input(true);
+    }
+
+    matches(item, query) {
+      const fields = this.scope === "titles" ? [item.title, item.id] : [item.title, item.id, item.summary, item.notes, item.tags];
+      return fields.some(text => text?.toLowerCase().includes(query)) || this.hits.has(item.id);
+    }
+
+    show(text, busy = false) {
+      this.status.hidden = !text;
+      this.status.classList.toggle("at-searching", busy);
+      this.status.setAttribute("aria-busy", String(busy));
+      if (this.status.textContent !== text) this.status.textContent = text;
+    }
+
+    cancel() {
+      clearTimeout(this.timer);
+      this.timer = 0;
+      this.controller?.abort();
+      this.controller = null;
+      this.hits.clear();
+      this.searched = "";
+      this.show("");
+    }
+
+    reset() {
+      this.cancel();
+      this.owners = null;
+    }
+
+    // Each render checks the query: a search cleared elsewhere (drill, new request, project change) drops its hits.
+    sync(query) {
+      if (!query) {
+        if (this.timer || this.controller || this.hits.size || !this.status.hidden) this.cancel();
+      } else if (this.searched && this.searched !== query) this.hits.clear();
+    }
+
+    input(now = false) {
+      this.cancel();
+      if (this.transcripts && this.view.search.value.trim()) {
+        this.show("Searching conversations…", true);
+        if (now) void this.run();
+        else this.timer = setTimeout(() => {
+          this.timer = 0;
+          void this.run();
+        }, RequestSearch.debounceMs);
+      }
+      this.view.render();
+    }
+
+    async run() {
+      const query = this.view.search.value.trim();
+      const {project} = this.view;
+      if (!query || !project || !this.transcripts) return;
+      this.controller?.abort();
+      const controller = this.controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      this.show("Searching conversations…", true);
+      try {
+        const params = new URLSearchParams({q: query, include_operations: String(this.scope === "tools")});
+        const [payload, owners] = await Promise.all([RequestSearch.json(`/api/history-search?${params}`, signal),
+          this.sessionOwners(project, signal)]);
+        if (controller !== this.controller) return;
+        this.collect(payload.results, owners);
+        this.searched = query.toLowerCase();
+        const count = [...this.hits.values()].reduce((sum, hit) => sum + hit.count, 0);
+        const indexing = payload.indexing ? " · still indexing history" : "";
+        this.show(this.hits.size
+          ? `${this.hits.size} request${this.hits.size === 1 ? "" : "s"} with ${count} conversation hit${count === 1 ? "" : "s"}${indexing}`
+          : `No conversation hits${indexing}`);
+      } catch (error) {
+        if (controller !== this.controller) return;
+        this.show(`Conversation search unavailable (${error.message}). Showing request matches only.`);
+      } finally {
+        if (controller === this.controller) this.controller = null;
+      }
+      this.view.render();
+    }
+
+    async sessionOwners(project, signal) {
+      const cached = this.owners;
+      if (cached?.project === project && Date.now() - cached.at < RequestSearch.ownersTtl) return cached.map;
+      const payload = await RequestSearch.json(`/api/at/tickets/sessions?project=${encodeURIComponent(project)}`, signal);
+      const map = new Map(Object.entries(payload.owners || {}));
+      this.owners = {project, at: Date.now(), map};
+      return map;
+    }
+
+    // Results arrive newest transcript first: a request keeps the newest snippet and adds up the hits of all its sessions.
+    collect(results, owners) {
+      const items = new Set(this.view.at.items.map(item => item.id));
+      for (const result of Array.isArray(results) ? results : []) {
+        const sub = !!result.is_subagent;
+        const conversation = sub ? result.parent_agent_session_id : result.agent_session_id;
+        const session = sub ? result.parent_open_session_id || result.parent_closed_session_id
+          : result.open_session_id || result.closed_session_id;
+        const owner = [session, conversation && `${result.agent_kind}:${conversation}`].map(key => key && owners.get(key)).find(Boolean);
+        const match = result.matches?.[0];
+        if (!owner || !items.has(owner) || !match) continue;
+        const count = Math.max(1, Number(result.count) || 0);
+        const hit = this.hits.get(owner);
+        if (hit) hit.count += count;
+        else this.hits.set(owner, {count, match, session, conversation, provider: result.agent_kind});
+      }
+    }
+
+    // Enter or click on a hit: open the request, the session that holds the hit (current or earlier), then the turn.
+    async open(id) {
+      const hit = this.hits.get(id);
+      const {at} = this.view;
+      const sessions = at.sessions;
+      if (!hit) return;
+      const query = this.view.search.value.trim();
+      const title = at.items.find(item => item.id === id)?.title || id;
+      at.returnToTask?.();
+      if (at.selected !== id) at.select(id);
+      at.app?.collapseMobileSidebarAfterSelection?.();
+      if (!sessions) return;
+      const project = at.project;
+      const here = () => at.project === project && at.selected === id;
+      const ready = () => here() && sessions.snapshot?.id === id && sessions.current();
+      for (const started = Date.now(); !ready() && here() && Date.now() - started < 8000;) await RequestSearch.sleep(100);
+      if (!ready()) return;
+      const {snapshot} = sessions;
+      const session = snapshot.session;
+      const same = entry => entry?.provider === hit.provider && entry.agent_session_id === hit.conversation;
+      const current = (session && (session.session_id === hit.session ||
+        (session.agent_kind === hit.provider && session.agent_session_id === hit.conversation))) || same(snapshot.current_history);
+      const earlier = current ? null : (snapshot.history || []).find(same);
+      if (earlier) await sessions.openHistory(earlier);
+      else if (sessions.entry && !sessions.entry.legacy) sessions.showCurrentTask();
+      if (!here()) return;
+      if (!current && !earlier && !same(snapshot.legacy_history)) {
+        this.show(`Opened ${title}. The session with this hit is not listed for the request any more.`);
+      } else if (!await this.reveal(id, hit, query) && here()) {
+        this.show(`Opened ${title}. The hit is not in the transcript shown (it may be a hidden tool call).`);
+      }
+    }
+
+    // Find the turn in the transcript, loading older pages as TermDeck's own "open at match" does, then mark it.
+    async reveal(id, hit, query) {
+      const {at} = this.view;
+      const app = at.app;
+      const body = document.getElementById("history-body");
+      if (!app || !body) return false;
+      const here = () => at.selected === id;
+      const target = RequestSearch.normal(hit.match.text).replace(/^…+|…+$/g, "").trim();
+      const terms = RequestSearch.normal(query).split(" ").filter(Boolean);
+      const find = exact => [...body.children].find(node => {
+        const text = RequestSearch.normal(node.textContent);
+        return exact ? target.length >= 8 && text.includes(target) : terms.length > 0 && terms.every(term => text.includes(term));
+      });
+      for (const started = Date.now(); here() && !body.childElementCount && Date.now() - started < 5000;) await RequestSearch.sleep(100);
+      await RequestSearch.sleep(150);
+      let turn = null;
+      for (let page = 0; here() && page < 25; page++) {
+        turn = find(true);
+        if (turn || !await app.loadOlderHistory?.()) break;
+      }
+      turn ||= here() ? find(false) : null;
+      if (!turn) return false;
+      turn.classList.add("history-search-target-turn");
+      turn.scrollIntoView({block: "center", behavior: "smooth"});
+      setTimeout(() => turn.classList.remove("history-search-target-turn"), 3200);
+      return true;
+    }
+  }
+
   class TaskSidebar {
-    static navigation = ".at-task-title, .at-fold-toggle:enabled";
+    static navigation = ".at-task-title, .at-search-hit, .at-fold-toggle:enabled";
 
     constructor(at, root) {
       this.at = at;
       this.root = root;
       this.popup = new SidebarPopup(this);
+      this.usage = new RequestUsage();
       this.header();
       this.tools = UI.mount("at-tools");
-      const box = UI.search("Search requests");
-      this.search = box.querySelector("input");
-      this.search.oninput = () => this.render();
+      this.searchBox = UI.search("Search requests");
+      this.searchBox.id = "at-request-search";
+      this.search = this.searchBox.querySelector("input");
+      this.search.title = at.app?.shortcutTitle?.("Search requests", "open-terminal-search") || "Search requests";
+      this.requestSearch = new RequestSearch(this);
+      this.search.oninput = () => this.requestSearch.input();
+      this.searchButton = document.getElementById("project-terminal-search-btn") || UI.button("Search requests", "search", () => {});
+      this.searchButton.id = "project-terminal-search-btn";
+      this.searchButton.classList.add("at-icon");
+      this.searchButton.setAttribute("aria-controls", this.searchBox.id);
+      this.searchButton.onclick = event => {
+        event.stopPropagation();
+        if (at.app?.sideView !== "terminals") at.app?.setSideView?.("terminals", false);
+        this.setSearchOpen(this.searchBox.hidden);
+      };
+      if (this.projectAdd.parentNode) this.projectAdd.before(this.searchButton);
+      else this.tools.append(this.searchButton);
       this.filter = UI.button("Active only", "pulse", () => {
         this.active = !this.active;
         this.render();
       });
-      this.stats = UI.button("Hide request stats", "eye", () => this.showStats(this.statsHidden));
-      this.add = UI.button("New request", "add", () => this.create(this.focus, this.creator));
-      this.tools.append(box, this.stats, this.filter, this.add);
+      this.stats = UI.button("Show task scheduling", "calendar", () => this.showStats(this.statsHidden));
+      this.tools.append(this.searchBox);
+      this.controls = UI.mount("at-request-controls");
+      this.controls.append(this.stats, this.filter, UI.mount("at-insights"));
+      const worktrees = document.getElementById("worktree-header-row");
+      (worktrees || this.tools).append(this.controls);
       this.crumbs = UI.element("nav", "at-crumbs");
       this.crumbs.setAttribute("aria-label", "Request path");
-      this.creator = UI.element("div", "at-creator");
       this.tree = UI.mount("at-tree");
       this.tree.setAttribute("aria-label", "Requests");
       this.tree.setAttribute("role", "region");
@@ -893,14 +1523,17 @@
       this.empty = UI.element("div", "header-picker-empty");
       this.error = UI.element("div", "at-order-error");
       this.error.setAttribute("role", "alert");
-      root.append(this.tools, this.crumbs, this.creator, this.error, this.tree, this.empty);
-      const insights = UI.mount("at-insights");
-      if (this.projectAdd.parentNode) this.projectAdd.parentNode.append(insights);
-      else root.append(insights);
-      const native = document.getElementById("settings-gear");
-      if (native) native.before(UI.mount("at-settings"));
-      else root.append(UI.mount("at-settings"));
+      root.append(this.tools, this.requestSearch.status, this.crumbs, this.error, this.tree, this.empty);
       this.drag = new SiblingDrag(this);
+      document.addEventListener("pointerdown", event => {
+        this.pointerType = event.pointerType;
+        if (event.pointerType !== "touch") return;
+        for (const row of this.rows.values()) {
+          row.usageHovered = row.usageFocused = false;
+          row.showUsage(false);
+        }
+      }, true);
+      document.addEventListener("keydown", () => { this.pointerType = null; }, true);
       root.addEventListener("keydown", event => this.keydown(event));
       window.addEventListener("at:select", () => this.selection());
       window.addEventListener("at:data", () => this.sync());
@@ -932,13 +1565,27 @@
       projects?.append(this.domains, this.projectAdd);
     }
 
+    setSearchOpen(open, focus = true) {
+      this.searchBox.hidden = !open;
+      this.searchButton.setAttribute("aria-expanded", String(open));
+      this.searchButton.setAttribute("aria-pressed", String(open));
+      const label = open ? "Close request search" : "Search requests";
+      this.searchButton.setAttribute("aria-label", label);
+      this.searchButton.title = open ? label : (this.at.app?.shortcutTitle?.(label, "open-terminal-search") || label);
+      this.searchButton.querySelector(".codicon").className = `codicon ${open ? "codicon-close" : "codicon-search"}`;
+      if (!open && this.search.value) {
+        this.search.value = "";
+        this.requestSearch.input();
+      }
+      if (focus) (open ? this.search : this.searchButton).focus({preventScroll: true});
+    }
+
     showStats(visible) {
       this.statsHidden = !visible;
-      this.stats.classList.toggle("on", !visible);
-      this.stats.setAttribute("aria-pressed", String(!visible));
-      this.stats.title = visible ? "Hide request stats" : "Show request stats";
+      this.stats.classList.toggle("on", visible);
+      this.stats.setAttribute("aria-pressed", String(visible));
+      this.stats.title = visible ? "Hide task scheduling" : "Show task scheduling";
       this.stats.setAttribute("aria-label", this.stats.title);
-      this.stats.replaceChildren(UI.icon(visible ? "eye" : "eye-closed"));
       this.tree.classList.toggle("at-hide-stats", !visible);
     }
 
@@ -947,19 +1594,52 @@
       this.deferred = false;
       this.drag.end();
       this.popup.close();
+      this.infoDialog?.close();
+      this.usage.entries.clear();
       this.active = false;
-      this.showStats(true);
+      this.showStats(false);
+      this.picked = new Set();
+      this.anchorId = null;
       this.domain = ".";
       this.focus = this.pending = null;
       this.search.value = this.error.textContent = "";
+      this.requestSearch.reset();
+      this.setSearchOpen(false, false);
       this.rows = new Map();
       this.observed = new Map();
-      this.expanded = new Set();
+      this.loadExpansion();
       this.folds = new Map();
       this.lastSelected = null;
-      this.creator.replaceChildren();
       this.tree.replaceChildren();
       this.root.parentElement.scrollTop = 0;
+    }
+
+    expansionKey() { return `agentoon.sidebar.expansion.${encodeURIComponent(this.project)}`; }
+
+    loadExpansion() {
+      this.expanded = new Set();
+      this.savedFolds = new Map();
+      this.restoredSelection = undefined;
+      if (!this.project) return;
+      try {
+        const saved = JSON.parse(localStorage.getItem(this.expansionKey()) || "null");
+        if (!saved) return;
+        if (Array.isArray(saved.expanded)) this.expanded = new Set(saved.expanded.filter(id => typeof id === "string"));
+        if (Array.isArray(saved.folds)) this.savedFolds = new Map(saved.folds.filter(entry =>
+          Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "boolean"));
+        this.restoredSelection = saved.selected;
+      } catch { /* Browser storage may be unavailable. */ }
+    }
+
+    saveExpansion() {
+      if (!this.project) return;
+      for (const [parent, folds] of this.folds) {
+        for (const [kind, fold] of folds) this.savedFolds.set(JSON.stringify([parent, kind]), fold.expanded);
+      }
+      try {
+        localStorage.setItem(this.expansionKey(), JSON.stringify({selected: this.at.selected,
+          expanded: [...this.expanded], folds: [...this.savedFolds]}));
+      } catch { /* Browser storage may be unavailable. */ }
     }
 
     sync() {
@@ -974,25 +1654,64 @@
       for (const row of this.rows.values()) if (row.row.isConnected) row.indicators();
     }
 
+    clearPicked() {
+      this.anchorId = null;
+      if (!this.picked.size) return;
+      this.picked.clear();
+      for (const row of this.rows.values()) if (row.row.isConnected) row.select();
+    }
+
+    pick(id, event) {
+      const toggle = event.metaKey || event.ctrlKey;
+      if (!toggle && !event.shiftKey) {
+        this.clearPicked();
+        this.anchorId = id;
+        return false;
+      }
+      event.preventDefault();
+      const ids = [...this.tree.querySelectorAll(".at-row[data-task-id]")]
+        .map(row => row.dataset.taskId).filter(key => this.model.items.get(key)?.status !== "done");
+      const end = ids.indexOf(id);
+      if (end < 0) return true;
+      const start = ids.indexOf(this.anchorId ?? (event.shiftKey ? this.at.selected : null));
+      if (event.shiftKey && start >= 0) {
+        if (!toggle) this.picked.clear();
+        for (const key of ids.slice(Math.min(start, end), Math.max(start, end) + 1)) this.picked.add(key);
+      } else {
+        if (!this.picked.size && start >= 0) this.picked.add(this.anchorId);
+        if (this.picked.has(id)) this.picked.delete(id);
+        else this.picked.add(id);
+        this.anchorId = id;
+      }
+      for (const row of this.rows.values()) if (row.row.isConnected) row.select();
+      return true;
+    }
+
     revealSelection() {
       const {selected} = this.at;
       if (this.lastSelected === selected) return false;
       if (selected && !this.model.items.has(selected)) return false;
       this.lastSelected = selected;
+      const restored = this.restoredSelection === selected;
+      this.restoredSelection = undefined;
+      if (restored) return false;
       let changed = false;
       const path = new Set();
       for (let id = selected; id !== this.focus && !path.has(id); id = this.model.parents.get(id)) {
         if (!this.model.parents.has(id)) break;
         path.add(id);
-        if (!this.expanded.has(id)) changed = true;
-        this.expanded.add(id);
+        if (id !== selected && !this.expanded.has(id)) {
+          changed = true;
+          this.expanded.add(id);
+        }
         const kind = this.model.partition(this.model.items.get(id));
-        if (kind !== "open") {
+        if (kind !== "open" || this.model.parents.get(id) === this.focus) {
           const fold = this.fold(this.model.parents.get(id), kind);
           if (!fold.expanded) changed = true;
           fold.expanded = true;
         }
       }
+      this.saveExpansion();
       return changed;
     }
 
@@ -1024,6 +1743,9 @@
     chooseDomain(domain) {
       if (this.domain !== domain) {
         for (const row of this.rows.values()) row.creator.replaceChildren();
+        for (const folds of this.folds.values()) {
+          for (const fold of folds.values()) fold.creator?.replaceChildren();
+        }
         this.domain = domain;
       }
       this.drill(null, true);
@@ -1036,30 +1758,333 @@
       this.focus = id;
       this.lastSelected = null;
       this.search.value = "";
-      this.creator.replaceChildren();
       this.root.parentElement.scrollTop = 0;
       this.render();
-      (this.crumbs.lastElementChild || this.search).focus({preventScroll: true});
+      (this.crumbs.lastElementChild || (this.searchBox.hidden ? this.searchButton : this.search)).focus({preventScroll: true});
       if (changed) window.dispatchEvent(new CustomEvent("at:drill", {detail: {id}}));
     }
 
-    create(parent, container) {
-      const form = this.at.tickets?.create?.(parent, this.domain, container);
+    create(parent, container, status = this.model.items.get(parent)?.status === "backlog" ? "backlog" : "active") {
+      const form = this.at.tickets?.create?.(parent, this.domain, container, status);
       form?.querySelector("input")?.focus();
+    }
+
+    writable() {
+      const {project, app} = this.at;
+      return !!project && !app?.readOnlyMode && (app?.projectSlug == null || app.projectSlug === project);
+    }
+
+    targetIds(row) {
+      return row && this.picked.has(row.id) ? [...this.picked] : row ? [row.id] : [];
+    }
+
+    hint(button, action) {
+      if (!action) return;
+      const app = this.at.app;
+      if (typeof app?.bindingFor !== "function" || typeof app?.bindingToDisplay !== "function" ||
+          typeof app?.keybindingDefinitions !== "function" || app.touchMobileLayoutEnabled?.()) return;
+      const binding = app.bindingFor(action);
+      if (!binding) return;
+      const display = app.bindingToDisplay(binding);
+      button.append(UI.element("span", "at-shortcut-hint", display));
+      button.title += ` (${display})`;
+    }
+
+    canRename(row) {
+      return this.writable() && row.item.status !== "done" && !TaskTree.managed(row.item) && row.item.extra?.interactive !== false;
+    }
+
+    async rename(row) {
+      if (!this.canRename(row)) return;
+      const {project, at} = this;
+      const oldTitle = row.item.title;
+      const title = await window.TermdeckDialogs.prompt("Request title", oldTitle, {title: "Rename request", confirmLabel: "Rename"});
+      if (title == null || !title.trim() || title.trim() === oldTitle || this.project !== project || at.project !== project ||
+          row.item.title !== oldTitle || !this.canRename(row)) return;
+      try {
+        await at.api("tickets", {method: "PATCH", body: {id: row.id, title: title.trim()}});
+        await at.refresh?.();
+      } catch (error) {
+        if (at.project === project) at.tickets?.report?.(error.message);
+      }
+    }
+
+    firstSibling(row) {
+      if (!row || !this.model) return null;
+      const partition = this.model.partition(row.item);
+      return this.model.branch(this.model.parents.get(row.id))[partition].find(item => this.model.siblings(row.item, item));
+    }
+
+    canMove(row) {
+      const first = this.firstSibling(row);
+      return this.writable() && !this.pending && !!first && first.id !== row.id;
+    }
+
+    moveToTop(row) {
+      if (!this.canMove(row)) return;
+      const order = this.model.reorder(row.item, this.firstSibling(row), false);
+      if (order) void this.saveOrder(order);
+    }
+
+    newRequest() {
+      const parent = this.model?.items.get(this.focus);
+      if (!this.writable() || !this.at.tickets?.create || (parent && (parent.status === "done" || parent.extra?.interactive === false))) return false;
+      const fold = this.fold(this.focus, "open");
+      fold.expanded = true;
+      this.saveExpansion();
+      this.search.value = "";
+      this.active = false;
+      this.render();
+      if (!fold.creator?.isConnected) return false;
+      this.create(this.focus, fold.creator, "active");
+      return true;
+    }
+
+    showInfo(row) {
+      this.infoDialog?.close();
+      const {project, usage} = this;
+      const item = row.item;
+      const dialog = UI.element("dialog", "at-request-info-dialog at-done-dialog at-dialog");
+      this.infoDialog = dialog;
+      dialog.setAttribute("aria-label", "Request info");
+      const heading = UI.element("h2", "", "Request info");
+      const title = UI.element("p", "at-info-title", item.title);
+      const meta = UI.element("dl", "at-info-meta");
+      for (const [label, value] of [["Request ID", row.id], ["Project", project], ["Status", item.status?.replaceAll("_", " ")],
+        ["Type", row.kind.isConnected ? row.kind.title : null]]) {
+        if (value) meta.append(UI.element("dt", "", label), UI.element("dd", "", value));
+      }
+      const detail = UI.element("div", "at-info-usage", "Loading usage…");
+      detail.setAttribute("aria-live", "polite");
+      const actions = UI.element("div", "at-ticket-actions");
+      const close = UI.button("Close", null, () => dialog.close(), "at-info-close");
+      close.textContent = "Close";
+      actions.append(close);
+      // What TermDeck's "Terminal info" showed, for the request's current session.
+      const session = UI.element("dl", "at-info-meta at-info-session");
+      session.hidden = true;
+      dialog.append(heading, title, meta, session, UI.element("h3", "", "Request usage"), detail, actions);
+      const sessions = this.at.sessions;
+      if (sessions?.path) void this.at.api(sessions.path(row.id)).then(snapshot => {
+        const record = snapshot?.session;
+        if (!dialog.open || snapshot?.id !== row.id || this.at.project !== project || !record) return;
+        const model = String(snapshot.model || "").replace(/^[^:]+:/, "");
+        for (const [label, value] of [["Session ID", record.session_id],
+          ["Agent", [record.agent_kind, model, snapshot.effort].filter(Boolean).join(" · ")],
+          ["Conversation ID", record.agent_session_id], ["Started", record.created_at_est],
+          ["Directory", record.cwd], ["Command", record.command]]) {
+          if (value) session.append(UI.element("dt", "", label), UI.element("dd", label === "Command" ? "at-info-command" : "", value));
+        }
+        session.hidden = !session.childElementCount;
+      }, () => {});
+      dialog.addEventListener("keydown", event => event.stopPropagation());
+      dialog.addEventListener("close", () => {
+        dialog.remove();
+        if (this.infoDialog === dialog) this.infoDialog = null;
+      }, {once: true});
+      document.body.append(dialog);
+      dialog.showModal();
+      close.focus();
+      void usage.get(project, row.id).then(data => {
+        if (dialog.open && this.project === project && this.at.project === project) detail.replaceChildren(RequestUsage.breakdown(data));
+      });
+    }
+
+    // Request actions that move to another request or open the list leave Files first.
+    static leavesFiles = new Set(["new-terminal", "open-terminal-search", "prev-terminal", "next-terminal",
+      "at-new-child", "at-collapse", "at-expand", "at-collapse-all", "at-expand-all", "at-focus-list", "at-next-unread"]);
+
+    shortcut(event, action = null) {
+      const app = this.at.app;
+      // Bindings with ⌘ / ⌃ / ⌥ work from the prompt and other fields too; plain keys stay with the field.
+      const typing = !!event.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), .monaco-editor, .xterm');
+      const modified = event.metaKey || event.ctrlKey || event.altKey;
+      if (event.defaultPrevented || event.isComposing || event.repeat || !app || !this.project ||
+          document.querySelector('dialog[open], .td-modal-backdrop, #keys-backdrop:not(.hidden), #modal-backdrop:not(.hidden), #restart-modal-backdrop:not(.hidden)') ||
+          (typing && !modified)) return false;
+      action ||= app.bindingMap?.()[app.eventToBinding?.(event)];
+      const focusedRow = this.rows.get(event.target?.closest?.(".at-row")?.dataset.taskId);
+      const elsewhere = !focusedRow && !this.popup.taskRow && (app.activeFileKey != null || (app.sideView && app.sideView !== "terminals"));
+      const leave = () => {
+        if (!elsewhere) return;
+        this.at.returnToTask();
+        if (app.sideView && app.sideView !== "terminals") app.setSideView?.("terminals", false);
+      };
+      const candidate = this.popup.taskRow || focusedRow || this.rows.get(this.at.selected);
+      const row = candidate?.row.isConnected ? candidate : null;
+      const ids = !this.popup.taskRow && this.picked.size > 1 ? [...this.picked] : this.targetIds(row);
+      const open = row?.item.status !== "done";
+      const writable = this.writable();
+      const selectedItem = this.at.item();
+      let run;
+      if (action === "new-terminal" && ids.length < 2) run = () => this.newRequest();
+      else if (action === "open-terminal-search") run = () => this.setSearchOpen(true);
+      else if (action === "recent-terminals" && app.openRecentTerminalsQuickOpen) run = () => app.openRecentTerminalsQuickOpen();
+      else if (action === "at-next-question" && this.at.questions?.openNext) run = () => this.at.questions.openNext();
+      else if (action === "at-focus-list") run = () => this.focusSelection();
+      else if (action === "at-next-unread") run = () => this.nextUnread(!typing);
+      else if (action === "at-collapse-all" || action === "at-expand-all") run = () => this.setTreeExpanded(null, action === "at-expand-all");
+      else if (action === "at-conversation" && selectedItem) {
+        const toggle = document.getElementById("at-conversation-toggle");
+        if (toggle && !toggle.hidden && !toggle.disabled) run = () => { this.at.returnToTask(); toggle.click(); };
+      }
+      else if (["prev-terminal", "next-terminal"].includes(action) && ids.length < 2) run = () => {
+        const entries = [...this.tree.querySelectorAll(".at-task-title")];
+        if (!entries.length) return;
+        const current = entries.indexOf(row?.title);
+        const index = current < 0 ? 0 : (current + (action === "prev-terminal" ? -1 : 1) + entries.length) % entries.length;
+        const next = entries[index];
+        this.clearPicked();
+        this.at.select(next.closest(".at-row").dataset.taskId);
+        // From the prompt, typing continues there for the next request.
+        if (!typing) next.focus({preventScroll: true});
+        else this.scrollToSelection();
+      };
+      else if (ids.length && action === "close-item" && (ids.length > 1 || open) && writable && this.at.tickets?.markDone) run = () => this.at.tickets.markDone(ids.length > 1 ? ids : row.id);
+      else if (row && ids.length === 1) {
+        if (action === "session-info") run = () => this.showInfo(row);
+        else if (action === "open-terminal-new-tab") run = () => this.openTab(row.id);
+        else if (action === "rename-terminal" && this.canRename(row)) run = () => this.rename(row);
+        else if (action === "move-active-to-top" && this.canMove(row)) run = () => this.moveToTop(row);
+        else if (action === "open-move-menu" && writable && open && (this.at.tickets?.status || this.canMove(row))) run = () => {
+          this.popup.task(row);
+          this.popup.moveMenu?.show(true);
+        };
+        else if (action === "at-new-child" && writable && open && row.item.extra?.interactive !== false && this.at.tickets?.create) {
+          run = () => this.newChild(row);
+        }
+        else if (action === "at-collapse" || action === "at-expand") run = () => this.setTreeExpanded(row.id, action === "at-expand");
+        else if (action === "at-stop-all" && writable && this.at.tickets?.stopAll) {
+          const running = this.runningIn(row.id);
+          if (running.length) run = () => this.at.tickets.stopAll(row.id, running);
+        }
+        else if (["restart-terminal", "fork-terminal", "copy-session-id", "mark-terminal-unread", "at-start-fresh"].includes(action) && this.at.sessions?.menuAction) {
+          run = () => this.at.sessions.menuAction(row.id, action);
+        }
+      }
+      if (!run) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      this.popup.close(true);
+      if (TaskSidebar.leavesFiles.has(action)) leave();
+      run();
+      return true;
+    }
+
+    // Titles of the requests in this tree whose agent session is running now: what Stop all would stop.
+    runningIn(id) {
+      const app = this.at.app;
+      const children = new Map();
+      for (const item of this.at.items) {
+        if (!children.has(item.parent_id)) children.set(item.parent_id, []);
+        children.get(item.parent_id).push(item);
+      }
+      const running = [];
+      const seen = new Set();
+      const stack = [this.at.item(id)].filter(Boolean);
+      while (stack.length) {
+        const item = stack.pop();
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        const sid = item.extra?.coordinator || item.extra?.agent_terminal;
+        const session = sid && app?.session?.(sid);
+        if (item.extra?.is_live || (session && session.running !== false && !session.exited)) running.push(item.title || item.id);
+        stack.push(...(children.get(item.id) || []));
+      }
+      return running;
+    }
+
+    newChild(row) {
+      if (!this.expanded.has(row.id) && row.toggle && !row.toggle.hidden) {
+        this.expanded.add(row.id);
+        this.saveExpansion();
+        this.render();
+      }
+      this.create(row.id, row.creator);
+    }
+
+    // ⌘⌥← / ⌘⌥→ fold or unfold the selected request and everything under it; with ⇧, every tree.
+    setTreeExpanded(rootId, open) {
+      if (!this.model) return;
+      let target = rootId;
+      if (target !== null) {
+        const branch = this.model.branch(target);
+        if (!branch.open.length && !branch.backlog.length && !branch.done.length) target = this.model.parents.get(target) ?? null;
+        if (target === null) return;
+      }
+      const ids = [];
+      const stack = target === null ? [...this.model.items.values()].filter(item => !this.model.parents.get(item.id)).map(item => item.id) : [target];
+      const seen = new Set();
+      while (stack.length) {
+        const id = stack.pop();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const {open: active, backlog, done} = this.model.branch(id);
+        const children = [...active, ...backlog, ...done];
+        if (!children.length) continue;
+        ids.push(id);
+        stack.push(...children.map(child => child.id));
+      }
+      for (const id of ids) {
+        if (open) this.expanded.add(id);
+        else this.expanded.delete(id);
+      }
+      this.saveExpansion();
+      this.render();
+      if (!open && target !== null && this.at.selected !== target && ids.includes(this.model.parents.get(this.at.selected) ?? "")) {
+        this.rows.get(target)?.title.focus({preventScroll: true});
+      }
+    }
+
+    // ⌥L and "Show this request in the list": the open request's row, unfolded and focused.
+    focusSelection() {
+      const app = this.at.app;
+      if (app?.sideView && app.sideView !== "terminals") app.setSideView?.("terminals", false);
+      if (app?.touchMobileLayoutEnabled?.() && app.setMobileSidebarCollapsed) app.setMobileSidebarCollapsed(false);
+      if (this.model && this.at.selected) {
+        this.lastSelected = null;
+        if (this.revealSelection()) this.render();
+      }
+      const row = this.rows.get(this.at.selected);
+      const target = row?.row.isConnected ? row.title : this.tree.querySelector(TaskSidebar.navigation) || this.search;
+      target?.focus({preventScroll: true});
+      this.scrollToSelection();
+    }
+
+    nextUnread(focus = true) {
+      const app = this.at.app;
+      if (!this.model || !app?.unreadSessions?.size) return;
+      const unread = [...this.model.items.values()].filter(item => {
+        const sid = TaskActivity.sessionId(item);
+        return sid && app.unreadSessions.has(sid);
+      }).map(item => item.id);
+      if (!unread.length) return;
+      const order = [...this.tree.querySelectorAll(".at-row[data-task-id]")].map(node => node.dataset.taskId);
+      const rank = id => {
+        const index = order.indexOf(id);
+        return index < 0 ? order.length + unread.indexOf(id) : index;
+      };
+      unread.sort((a, b) => rank(a) - rank(b));
+      const current = this.at.selected ? rank(this.at.selected) : -1;
+      const next = unread.find(id => rank(id) > current) || unread[0];
+      this.clearPicked();
+      this.at.select(next);
+      if (focus) this.focusSelection();
+      else this.scrollToSelection();
     }
 
     keydown(event) {
       event.stopPropagation();
+      if (this.shortcut(event) || event.defaultPrevented) return;
+      if (event.target !== this.search && event.target.closest("input, textarea, select, [contenteditable]")) return;
       if (event.key === "Escape") {
-        if (this.search.value) {
-          this.search.value = "";
-          this.render();
-          this.search.focus();
-        } else if (this.focus) this.drill(this.model.items.get(this.focus).parent_id ?? null);
-      } else if (event.target === this.search && ["ArrowDown", "Enter"].includes(event.key)) {
+        if (this.picked.size) this.clearPicked();
+        else if (!this.searchBox.hidden) this.setSearchOpen(false);
+        else if (this.focus) this.drill(this.model.items.get(this.focus).parent_id ?? null);
+      } else if (event.target === this.search && !event.metaKey && !event.ctrlKey && !event.altKey && ["ArrowDown", "Enter"].includes(event.key)) {
         this.tree.querySelector(TaskSidebar.navigation)?.focus();
         event.preventDefault();
-      } else if (event.target.matches(TaskSidebar.navigation) && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+      } else if (!event.metaKey && !event.ctrlKey && !event.altKey && event.target.matches(TaskSidebar.navigation) && ["ArrowDown", "ArrowUp"].includes(event.key)) {
         const entries = [...this.tree.querySelectorAll(TaskSidebar.navigation)];
         const index = entries.indexOf(event.target);
         entries[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
@@ -1088,18 +2113,25 @@
     fold(parent, kind) {
       if (!this.folds.has(parent)) this.folds.set(parent, new Map());
       const folds = this.folds.get(parent);
-      if (!folds.has(kind)) folds.set(kind, new TaskFold(this, kind));
+      if (!folds.has(kind)) folds.set(kind, new TaskFold(this, parent, kind));
       return folds.get(kind);
     }
 
     branches(parent, depth) {
       const group = this.model.branch(parent);
-      const nodes = group.open.map(item => this.branch(item, depth));
+      const nodes = [];
+      const section = depth === 0 && !!this.project;
       for (const kind of Object.keys(TaskFold.labels)) {
         const items = group[kind];
-        if (!items.length) continue;
+        if (!items.length && (!section || kind === "done" || this.model.query || (kind === "backlog" && this.active))) continue;
+        if (!section && kind === "open") {
+          for (const item of items) nodes.push(this.branch(item, depth));
+          continue;
+        }
         const fold = this.fold(parent, kind);
-        nodes.push(fold.update(items));
+        fold.update(items, section);
+        if (section) nodes.push(...fold.section());
+        else nodes.push(fold.button);
         if (fold.open) for (const item of items) nodes.push(this.branch(item, depth));
       }
       return nodes;
@@ -1132,24 +2164,64 @@
       this.domainButton.setAttribute("aria-label", "Choose domain: " + this.domainButton.title);
       this.projectAdd.disabled = !this.at.settings?.add;
       this.filter.setAttribute("aria-pressed", String(this.active));
-      const parent = this.model.items.get(this.focus);
-      this.add.hidden = !!parent && (parent.extra?.interactive === false || parent.status === "done");
-      this.add.disabled = !this.project || !this.at.tickets?.create;
-      this.add.title = this.focus ? "New child request" : "New request";
-      this.add.setAttribute("aria-label", this.add.title);
       this.breadcrumbs();
       for (const id of this.rows.keys()) if (!this.model.items.has(id)) this.rows.delete(id);
       for (const id of this.folds.keys()) {
         if (id !== null && !this.model.items.has(id)) this.folds.delete(id);
       }
-      const groups = this.branches(this.focus, 0);
+      const unloaded = !!this.project && (this.at.loadingRequests || !!this.at.ticketsError);
+      const groups = unloaded ? [] : this.branches(this.focus, 0);
       UI.reconcile(this.tree, groups);
-      this.empty.hidden = !!groups.length;
-      this.empty.textContent = this.project ? this.focus ? "No child requests" : "No requests" : "Choose a project";
+      const count = this.picked.size;
+      for (const id of this.picked) {
+        if (!this.rows.get(id)?.row.isConnected || this.model.items.get(id)?.status === "done") this.picked.delete(id);
+      }
+      if (count !== this.picked.size) {
+        this.popup.close();
+        for (const row of this.rows.values()) if (row.row.isConnected) row.select();
+      }
+      this.paintEmpty(unloaded);
       if (this.popup.anchor && !this.popup.anchor.isConnected) this.popup.close();
       if (focused?.isConnected && focused !== document.activeElement) focused.focus({preventScroll: true});
       this.root.parentElement.scrollTop = scroll;
       if (selectionChanged) this.scrollToSelection();
+    }
+
+    paintEmpty(unloaded) {
+      const error = this.at.ticketsError;
+      const key = !this.project ? "project" : unloaded ? (error ? "error:" + error : "loading")
+        : this.tree.querySelector(".at-row") ? "" : this.model.query ? "query" : this.focus ? "focus" : this.active ? "active" : "none";
+      this.empty.hidden = !key;
+      if (this.emptyKey === key) return;
+      this.emptyKey = key;
+      this.empty.className = "header-picker-empty";
+      this.empty.removeAttribute("aria-busy");
+      if (key === "loading") {
+        this.empty.className = "at-skeleton";
+        this.empty.setAttribute("aria-busy", "true");
+        this.empty.setAttribute("aria-label", "Loading requests");
+        this.empty.replaceChildren(UI.element("span"), UI.element("span"), UI.element("span"));
+        return;
+      }
+      this.empty.removeAttribute("aria-label");
+      if (key.startsWith("error:")) {
+        this.empty.className = "at-load-failed";
+        const retry = UI.button("Retry", null, () => void this.at.refresh());
+        retry.textContent = "Retry";
+        this.empty.replaceChildren(UI.element("strong", "", "Could not load requests"),
+          UI.element("span", "at-load-detail", error), retry);
+        return;
+      }
+      if (key === "none") {
+        this.empty.className = "at-empty-requests";
+        const binding = this.at.app?.bindingFor?.("new-terminal");
+        const keys = binding && this.at.app.bindingToDisplay ? this.at.app.bindingToDisplay(binding) : "";
+        this.empty.replaceChildren(document.createTextNode("No requests yet" + (keys ? " — " : "")));
+        if (keys) this.empty.append(UI.element("kbd", "", keys), document.createTextNode(" to create one"));
+        return;
+      }
+      this.empty.textContent = {project: "Choose a project", query: "No matching requests", focus: "No child requests",
+        active: "No active requests"}[key] || "";
     }
 
     async saveOrder(order) {

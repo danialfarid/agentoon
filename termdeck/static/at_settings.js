@@ -10,17 +10,18 @@
       this.panel.setAttribute("role", "dialog");
       this.panel.setAttribute("aria-labelledby", "at-settings-title");
       this.panel.innerHTML = `
-        <header><strong id="at-settings-title"></strong><button type="button" aria-label="Close">×</button></header>
+        <header><div class="at-settings-heading"><strong id="at-settings-title"></strong><span data-project-context></span></div>
+          <div class="at-controls"><button type="button" data-menu>‹ Settings</button><button type="button" data-close aria-label="Close">×</button></div></header>
         <div role="status"></div>
-        <fieldset></fieldset>
-        <div class="at-machine"><span>Resources</span></div>`;
+        <fieldset></fieldset>`;
       document.body.append(this.panel);
       this.content = this.panel.querySelector("fieldset");
       this.status = this.panel.querySelector("[role=status]");
-      this.machine = this.panel.querySelector(".at-machine");
-      this.panel.querySelector("header button").onclick = () => this.close();
+      this.drafts = new Map();
+      this.panel.querySelector("[data-close]").onclick = () => this.close();
+      this.panel.querySelector("[data-menu]").onclick = () => this.returnToMenu();
       document.addEventListener("pointerdown", event => {
-        if (!this.panel.hidden && !this.panel.contains(event.target) && !this.gear.contains(event.target) &&
+        if (!this.panel.hidden && !this.panel.contains(event.target) &&
             !event.target.closest("#context-menu")) this.close(false);
       }, true);
       document.addEventListener("keydown", event => {
@@ -32,54 +33,64 @@
     }
 
     mount() {
-      if (!this.gear?.isConnected) {
-        const native = document.getElementById("settings-gear");
-        let slot = document.getElementById("at-settings");
-        if (!slot) {
-          slot = document.createElement("button");
-          slot.id = "at-settings";
-          if (native) native.before(slot);
-          else document.body.append(slot);
-        }
-        this.gear = slot.matches("button") ? slot : slot.appendChild(document.createElement("button"));
-        this.gear.type = "button";
-        this.gear.title = "Agentoon settings";
-        this.gear.setAttribute("aria-label", this.gear.title);
-        this.gear.setAttribute("aria-haspopup", "dialog");
-        this.gear.setAttribute("aria-controls", this.panel.id);
-        this.gear.setAttribute("aria-expanded", "false");
-        this.gear.innerHTML = '<span class="codicon codicon-settings" aria-hidden="true"></span>';
-        this.gear.onclick = () => this.panel.hidden ? this.open() : this.close();
-      }
-      const stats = document.getElementById("bottombar-stats");
-      if (stats && stats.parentNode !== this.machine) this.machine.append(stats);
+      this.gear = document.getElementById("settings-gear");
       if (this.project === this.at.project) return;
       this.close(false);
       this.project = this.at.project;
-      document.documentElement.style.removeProperty("--at-text-size");
-      if (this.project) this.load();
     }
 
     close(focus = true) {
+      this.captureDraft?.();
+      this.captureDraft = null;
       this.operation = null;
       this.content.disabled = false;
       this.panel.hidden = true;
-      this.gear.setAttribute("aria-expanded", "false");
-      if (focus) (this.returnTo?.isConnected ? this.returnTo : this.gear).focus();
+      this.page = null;
+      if (focus) (this.returnTo?.isConnected ? this.returnTo : this.gear)?.focus();
     }
 
-    show(title, adding = false) {
-      if (this.panel.hidden) this.returnTo = adding ? document.activeElement : this.gear;
+    returnToMenu() {
+      this.close(false);
+      if (!this.gear) return;
+      this.at.app.openSettingsPopover(this.gear);
+      document.querySelector("#settings-popover button:enabled")?.focus({preventScroll: true});
+    }
+
+    show(title, page) {
+      this.captureDraft?.();
+      this.captureDraft = null;
+      this.returnTo = page === "add" ? document.activeElement : this.gear;
+      this.page = page;
       this.operation = null;
       this.content.disabled = false;
       this.panel.classList.remove("at-prompt-editor");
       this.content.replaceChildren();
       this.feedback("");
       this.panel.querySelector("strong").textContent = title;
-      this.machine.hidden = adding;
+      const scope = this.panel.querySelector("[data-project-context]");
+      scope.textContent = title === "Add project" ? "" : this.project || "";
+      scope.hidden = !scope.textContent;
+      this.panel.querySelector("[data-menu]").hidden = page === "add";
+      document.getElementById("settings-popover")?.classList.add("hidden");
       this.panel.hidden = false;
-      this.gear.setAttribute("aria-expanded", "true");
-      this.panel.querySelector("header button").focus();
+      this.panel.querySelector("[data-close]").focus();
+    }
+
+    draftKey(kind, ...scope) {
+      return "agentoon.settings.draft." + JSON.stringify([this.project, kind, ...scope]);
+    }
+
+    readDraft(key) {
+      if (this.drafts.has(key)) return this.drafts.get(key);
+      try { return JSON.parse(sessionStorage.getItem(key) || "null"); } catch { return null; }
+    }
+
+    writeDraft(key, draft) {
+      this.drafts.set(key, draft);
+      try {
+        if (draft) sessionStorage.setItem(key, JSON.stringify(draft));
+        else sessionStorage.removeItem(key);
+      } catch {}
     }
 
     feedback(message, error = false) {
@@ -123,172 +134,84 @@
     }
 
     prompts() {
-      this.show("Project prompts", true);
+      this.show("Project prompts", "prompts");
       this.panel.classList.add("at-prompt-editor");
       this.content.innerHTML = `
-        <div class="at-controls"><button data-back>‹ Settings</button><output></output></div>
+        <output></output>
         <label>Instruction file<select data-section></select></label>
         <textarea spellcheck="false" aria-label="Project instruction text"></textarea>
         <div class="at-controls"><button data-save class="at-primary">Save for project</button>
-          <button data-reset>Use default</button><span data-source></span></div>
-        <p>Changes apply to new sessions. Keep template variables. Text inside &lt;!-- … --&gt; stays local.
+          <button data-discard>Reset edits</button><button data-reset>Use default</button><span data-source></span></div>
+        <p>New projects use .oo/prompts for overrides. Legacy projects use .agentoon/prompts.
+          Changes apply to new sessions. Keep template variables. Text inside &lt;!-- … --&gt; stays local.
           The provider file runs first, followed by permissions.md, the active mode and role instructions.
           Run <code>agentoon prompts check</code> after CLI upgrades to compare the provider originals.</p>
         <details><summary>Bundled instruction</summary><pre data-default></pre></details>`;
       const field = selector => this.content.querySelector(selector);
       const select = field("[data-section]"), editor = field("textarea");
-      let saved;
+      let saved, revision;
+      const key = section => this.draftKey("prompt", section);
+      const remember = () => {
+        if (!saved) return;
+        this.writeDraft(key(saved.section), editor.value !== saved.content ? {content: editor.value, revision} : null);
+      };
+      this.captureDraft = remember;
+      editor.oninput = remember;
       const render = result => {
         saved = result;
         select.value = result.section;
-        field("output").textContent = ".agentoon/prompts/" + result.section + ".md";
+        field("output").textContent = result.path || "prompts/" + result.section + ".md";
         field("[data-source]").textContent = result.custom ? "Project override" : "Bundled";
         field("[data-reset]").disabled = !result.custom;
-        editor.value = result.content;
+        const draft = this.readDraft(key(result.section));
+        const restored = draft && draft.content !== result.content;
+        editor.value = restored ? draft.content : result.content;
+        revision = restored ? draft.revision : result.revision;
+        if (!restored) this.writeDraft(key(result.section), null);
         field("[data-default]").textContent = result.default;
+        if (restored) return revision !== result.revision
+          ? "Draft restored. The saved instruction changed. Reset edits to load the current version."
+          : "Unsaved instruction restored.";
       };
-      const dirty = () => saved && editor.value !== saved.content;
       const load = section => this.run(async current => {
         const result = await this.at.api("settings/prompts?section=" + encodeURIComponent(section));
         if (!current()) return;
         select.replaceChildren(...result.sections.map(name => new Option(name + ".md", name)));
-        render(result);
+        return render(result);
       });
       select.onchange = () => {
+        if (!saved) return;
         const name = select.value;
         select.value = saved.section;
-        if (!dirty() || confirm("Discard unsaved changes to this file?")) load(name);
-      };
-      field("[data-back]").onclick = () => {
-        if (!dirty() || confirm("Discard unsaved changes to this file?")) this.open();
+        remember();
+        load(name);
       };
       const save = content => this.run(async current => {
-        const result = await this.post("prompts", {section: saved.section, revision: saved.revision, content});
-        if (current()) render(result);
+        if (!saved) return;
+        const result = await this.post("prompts", {section: saved.section, revision, content});
+        if (current()) {
+          this.writeDraft(key(saved.section), null);
+          render(result);
+        }
         return content === null ? "Using bundled instruction." : "Project instruction saved.";
       });
       field("[data-save]").onclick = () => save(editor.value);
+      field("[data-discard]").onclick = () => {
+        if (!saved) return;
+        this.writeDraft(key(saved.section), null);
+        render(saved);
+        this.feedback("Saved instruction loaded.");
+      };
       field("[data-reset]").onclick = () => {
-        if (confirm("Remove this project override and use the bundled file?")) save(null);
+        if (saved && confirm("Remove this project override and use the bundled file?")) save(null);
       };
       load("coordinate");
-    }
-
-    open() {
-      this.show("Agentoon settings");
-      this.content.innerHTML = `
-        <div class="at-controls"><button data-theme>Themes &amp; fonts</button>
-          <button data-prompts>Prompts</button><button data-project>+ Project</button><button data-domain>+ Domain</button></div>
-        <div data-recovery hidden>
-          <p>Reconnect the folder and reopen settings, or load .agentoon in this project for settings and
-            future status updates. No files will be moved.</p>
-          <button class="at-primary">Return to project storage</button>
-        </div>
-        <div data-preferences hidden>
-          <label>Agentoon text (px)<input type="number" min="13" max="22" required></label>
-          <div class="at-controls"><button data-save class="at-primary">Save</button>
-            <button data-export>Export saved</button><button data-import>Import…</button>
-            <input type="file" accept=".json,application/json" hidden></div>
-          <label>Storage<select>
-            <option value="project">Project · .agentoon</option>
-            <option value="home">~/.agentoon/projects/…</option>
-            <option value="custom">Choose folder…</option>
-          </select></label>
-          <output></output>
-          <p>Switch loads the destination’s settings.json and directs future status.md updates there.
-            Nothing moves. Tasks and memory stay in the project. Export includes only saved Agentoon preferences.</p>
-          <button data-switch>Switch storage</button>
-        </div>`;
-      const field = selector => this.content.querySelector(selector);
-      field("[data-prompts]").onclick = () => this.prompts();
-      field("[data-theme]").onclick = () => {
-        this.close();
-        this.at.app.openSettingsPopover(document.getElementById("settings-gear") || this.gear);
-      };
-      for (const kind of ["project", "domain"]) field("[data-" + kind + "]").onclick = () => this.add(kind);
-      this.size = field("[type=number]");
-      this.storage = field("select");
-      this.storage.onchange = () => this.feedback("Switch storage to load the destination. Unsaved edits won’t move.");
-      field("[data-save]").onclick = () => this.run(async current => {
-        if (this.storage.value !== this.saved.location) throw new Error("Switch storage or reselect the current location before saving.");
-        if (!Number.isInteger(this.size.valueAsNumber) || this.size.valueAsNumber < 13 || this.size.valueAsNumber > 22)
-          throw new Error("Choose a whole number from 13 to 22.");
-        const body = {revision: this.saved.revision, settings: {version: 1, text_size: this.size.valueAsNumber}};
-        const saved = await this.at.api("settings", {method: "PUT", body});
-        if (current()) this.apply(saved);
-        return "Settings saved.";
-      });
-      field("[data-export]").onclick = () => this.download();
-      const file = field("[type=file]");
-      field("[data-import]").onclick = () => file.click();
-      file.onchange = () => this.run(async current => {
-        const selected = file.files[0];
-        file.value = "";
-        if (!selected) return;
-        if (selected.size > 8192) throw new Error("Choose a settings file up to 8 KiB.");
-        const source = new TextDecoder("utf-8", {fatal: true}).decode(await selected.arrayBuffer());
-        if (!current()) return;
-        const imported = await this.post("review", {source});
-        if (current()) this.size.value = imported.text_size;
-        return `Review import: ${imported.text_size} px. Save to apply.`;
-      });
-      field("[data-switch]").onclick = () => this.run(async current => {
-        const body = {location: this.storage.value, revision: this.saved.revision};
-        if (body.location === "custom") {
-          const choice = await this.post("choose", {kind: "custom"});
-          if (!current() || choice.cancelled) return "Storage unchanged.";
-          body.token = choice.token;
-        }
-        const saved = await this.post("switch", body);
-        if (current()) this.apply(saved);
-        return "Destination settings loaded.";
-      });
-      this.load();
-    }
-
-    load() {
-      this.run(async current => {
-        const saved = await this.at.api("settings");
-        if (!current()) return;
-        if (!saved.recovery_revision) return this.apply(saved);
-        this.gear.title = "Agentoon settings · External storage unavailable";
-        if (this.panel.hidden) return;
-        const recovery = this.content.querySelector("[data-recovery]");
-        recovery.hidden = false;
-        recovery.querySelector("button").onclick = () => this.run(async current => {
-          const local = await this.post("recover", {recovery_revision: saved.recovery_revision});
-          if (current()) this.apply(local);
-          return "Project settings loaded. External files were not changed.";
-        });
-        throw new Error("External storage is unavailable or unsafe: " + saved.directory);
-      });
-    }
-
-    apply(saved) {
-      this.saved = saved;
-      this.gear.title = "Agentoon settings";
-      document.documentElement.style.setProperty("--at-text-size", saved.settings.text_size + "px");
-      if (this.panel.hidden) return;
-      this.content.querySelector("[data-recovery]").hidden = true;
-      this.content.querySelector("[data-preferences]").hidden = false;
-      this.size.value = saved.settings.text_size;
-      this.storage.value = saved.location;
-      this.content.querySelector("output").textContent = saved.directory;
-    }
-
-    download() {
-      const link = document.createElement("a");
-      link.download = "agentoon-settings.json";
-      link.href = URL.createObjectURL(new Blob([JSON.stringify(this.saved.settings, null, 2) + "\n"],
-        {type: "application/json"}));
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }
 
     add(kind) {
       if (!["project", "domain"].includes(kind)) return;
       const project = kind === "project";
-      this.show(project ? "Add project" : "Add domain", true);
+      this.show(project ? "Add project" : "Add domain", "add");
       this.content.innerHTML = `
         <label>Folder<select><option value="existing">Existing folder</option>
           <option value="new">Create new folder</option></select></label>
@@ -308,7 +231,7 @@
         choose.textContent = creating() ? "Choose parent…" : "Choose folder…";
         field("output").textContent = project ? choice?.directory || "" : this.project + "/" + path;
         const initialize = project && choice && !choice.configured;
-        field("p").textContent = initialize ? "Initialize Agentoon here: add agentoon.toml, tasks, coding standards and memory if missing." :
+        field("p").textContent = initialize ? "Initialize Agentoon here with .oo/settings.toml, coding standards and memory. New requests and prompt overrides use .oo/requests and .oo/prompts." :
           project ? "" : "Adds missing knowledge and memory files without replacing existing content.";
         confirm.textContent = initialize ? "Initialize & add" : "Add " + kind;
         confirm.disabled = (project ? !choice : !path && !creating()) || (creating() && !leaf.value.trim());

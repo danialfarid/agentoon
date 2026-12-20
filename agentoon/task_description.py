@@ -1,6 +1,7 @@
 import re
 import tomllib
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -87,6 +88,11 @@ class TaskDescription(Schema):
 
     @classmethod
     def parse_yaml(cls, text: str, path: Path) -> "TaskDescription":
+        return cls._parsed_yaml(text, path).model_copy(deep=True)
+
+    @classmethod
+    @lru_cache(maxsize=512)
+    def _parsed_yaml(cls, text: str, path: Path) -> "TaskDescription":
         try:
             value = yaml.load(text, Loader=TicketLoader)
             if (not isinstance(value, dict) or "eta_date" in value or not isinstance(value.get("title"), str)

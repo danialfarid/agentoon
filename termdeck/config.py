@@ -25,7 +25,7 @@ class TermdeckConfig:
     REMOTE_CREDENTIALS_FILE = DATA_DIR / "remote-credentials.json"
     UPDATE_CHECK_FILE = DATA_DIR / "update-check.json"
     CLOSED_SESSIONS_FILE = DATA_DIR / "closed_sessions.json"
-    CLOSED_HISTORY_MAX = 100
+    CLOSED_HISTORY_MAX = 500
     PROJECTS_FILE = DATA_DIR / "projects.json"
     SCROLLBACK_DIR = DATA_DIR / "scrollback"
     IMPORTED_TRANSCRIPTS_DIR = DATA_DIR / "imported-transcripts"
@@ -161,6 +161,7 @@ class TermdeckConfig:
     API_SESSION_ROUTE = "/api/sessions/{session_id}"
     API_SESSION_STATUS_ROUTE = "/api/sessions/{session_id}/status"
     API_SESSION_CHILDREN_STATUS_ROUTE = "/api/sessions/{session_id}/children/status"
+    API_SESSION_PROMPT_HISTORY_ROUTE = "/api/sessions/{session_id}/prompt-history"
     API_SESSION_DRAFT_HISTORY_ROUTE = "/api/sessions/{session_id}/draft/history"
     API_SESSION_DRAFT_VERSION_ROUTE = "/api/sessions/{session_id}/draft/history/{version_id}"
     # What an agent said back, which is what a caller is waiting for. `/response/final` is the same
@@ -442,6 +443,7 @@ class TermdeckConfig:
     # refused push is recovered from.
     DRAFT_HISTORY_DATABASE = DATA_DIR / "draft-history.sqlite3"
     DRAFT_HISTORY_MAX_VERSIONS_PER_DRAFT = 50
+    PROMPT_HISTORY_MAX_ENTRIES = 50
     SELECTION_COPY_HISTORY_MAX = 50
     WORKTREES_DIR = DATA_DIR / "worktrees"
     WORKTREE_REGISTRY_FILE = DATA_DIR / "worktrees.json"

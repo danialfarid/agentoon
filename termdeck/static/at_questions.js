@@ -90,12 +90,7 @@
     }
 
     createControls() {
-      this.bell = this.button("", () => {
-        this.renderDialog();
-        this.dialog.showModal();
-        this.bell.setAttribute("aria-expanded", "true");
-        void this.refresh(true);
-      });
+      this.bell = this.button("", () => this.open());
       this.bell.id = "at-questions-bell";
       this.bell.setAttribute("aria-haspopup", "dialog");
       this.bell.setAttribute("aria-controls", "at-questions-dialog");
@@ -110,14 +105,13 @@
         });
       });
 
-      this.dialog = this.element("dialog");
+      this.dialog = this.element("dialog", "", "at-dialog");
       this.dialog.id = "at-questions-dialog";
       this.dialog.setAttribute("aria-labelledby", "at-questions-title");
       const header = this.element("header");
       const title = this.element("h2", "Questions", "modal-title");
       title.id = "at-questions-title";
       const close = this.button("Close", () => this.dialog.close());
-      close.autofocus = true;
       const headerActions = this.element("div", "", "modal-actions");
       headerActions.append(close);
       header.append(title, headerActions);
@@ -132,10 +126,22 @@
         if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
           event.preventDefault();
           if (!this.send.disabled) void this.submit();
+        } else if (/^[1-9]$/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey &&
+                   event.target !== this.text) {
+          const choice = this.options.querySelectorAll("input")[Number(event.key) - 1];
+          if (!choice || this.options.disabled) return;
+          event.preventDefault();
+          choice.checked = true;
+          choice.dispatchEvent(new Event("change"));
+          choice.focus();
         }
       });
       this.context = this.element("p", "", "at-question-context");
-      this.prompt = this.element("p", "", "at-question-prompt");
+      this.contextText = document.createTextNode("");
+      this.goTo = this.button("Go to request", () => this.goToRequest());
+      this.goTo.className = "at-question-goto";
+      this.context.append(this.contextText, this.goTo);
+      this.prompt = this.element("div", "", "at-question-prompt");
       this.recommendation = this.element("p", "", "at-question-recommendation");
       this.options = this.element("fieldset");
       this.text = this.element("textarea");
@@ -175,6 +181,90 @@
       });
       this.bell.setAttribute("aria-expanded", "false");
       document.body.append(this.dialog);
+    }
+
+    // Opens on the first question of the request (or of its descendants), else on the current one.
+    open(taskId = null) {
+      if (!this.bell || this.bell.disabled) return false;
+      const index = taskId ? this.indexFor(taskId) : -1;
+      if (index >= 0) this.index = index;
+      this.renderDialog();
+      if (!this.dialog.open) this.dialog.showModal();
+      this.bell.setAttribute("aria-expanded", "true");
+      this.focusAnswer();
+      void this.refresh(true);
+      return true;
+    }
+
+    // ⌥Q: the next pending question, wrapping; the first one when the dialog is closed.
+    openNext() {
+      if (!this.rows.length) return this.open();
+      if (this.dialog.open) this.index = (this.index + 1) % this.rows.length;
+      else {
+        const selected = this.indexFor(this.at?.selected);
+        this.index = selected >= 0 ? selected : 0;
+      }
+      this.rendered = "";
+      return this.open();
+    }
+
+    indexFor(taskId) {
+      if (!taskId) return -1;
+      const parents = new Map((this.at?.items || []).map(item => [item.id, item.parent_id]));
+      return this.rows.findIndex(question => {
+        for (let id = question.task_id, seen = new Set(); id && !seen.has(id); id = parents.get(id)) {
+          if (id === taskId) return true;
+          seen.add(id);
+        }
+        return false;
+      });
+    }
+
+    focusAnswer() {
+      if (!this.dialog.open || this.form.hidden) return;
+      const choices = [...this.options.querySelectorAll("input")];
+      const target = this.options.hidden ? this.text : choices.find(choice => choice.checked) || choices[0] || this.text;
+      target?.focus({preventScroll: true});
+    }
+
+    goToRequest() {
+      const question = this.rows[this.index];
+      if (!question) return;
+      this.dialog.close();
+      this.at?.returnToTask?.();
+      this.at?.select?.(question.task_id);
+      this.at?.sidebar?.focusSelection?.();
+    }
+
+    questionFor(taskId) {
+      return this.rows.find(question => question.task_id === taskId) || null;
+    }
+
+    // The pending question of the open request, as the last block above its prompt.
+    paintBanner() {
+      const area = document.getElementById("history-area");
+      const composer = document.getElementById("history-composer");
+      if (!area || !composer) return;
+      if (!this.banner) {
+        this.banner = this.element("div", "", "at-question-banner");
+        this.banner.id = "at-question-banner";
+        this.banner.setAttribute("role", "status");
+        this.bannerText = this.element("div", "", "at-question-banner-text");
+        this.bannerOpen = this.button("Answer", () => this.open(this.bannerTask));
+        this.bannerOpen.className = "modal-primary";
+        const label = this.element("span", "Question waiting", "at-question-banner-label");
+        label.prepend(this.icon());
+        this.banner.append(label, this.bannerText, this.bannerOpen);
+      }
+      if (this.banner.nextSibling !== composer) composer.before(this.banner);
+      const question = this.at?.selected ? this.questionFor(this.at.selected) : null;
+      this.banner.hidden = !question;
+      if (!question) return;
+      this.bannerTask = question.task_id;
+      const key = this.key(question);
+      if (this.banner.dataset.key === key) return;
+      this.banner.dataset.key = key;
+      this.bannerText.replaceChildren(window.ATMarkdown ? window.ATMarkdown(question.question) : question.question);
     }
 
     current(generation) {
@@ -242,6 +332,7 @@
       this.bell.setAttribute("aria-label", `Questions, ${count} outstanding`);
       this.bell.classList.toggle("at-has-questions", count > 0);
       this.markRows();
+      this.paintBanner();
       if (this.dialog.open) this.renderDialog();
     }
 
@@ -279,7 +370,7 @@
           badge.append(this.icon());
           title.prepend(badge);
         }
-        const label = `${count} outstanding ${count === 1 ? "question" : "questions"} on this task or its descendants`;
+        const label = `${count} outstanding ${count === 1 ? "question" : "questions"} on this request or its children`;
         if (badge.getAttribute("aria-label") !== label) badge.setAttribute("aria-label", label);
         this.describeTitle(title, badge.id);
       }
@@ -321,8 +412,9 @@
       const draft = this.draft(question);
       if (this.rendered !== key) {
         this.rendered = key;
-        this.context.textContent = `#${question.number} · ${question.task_title} · ${question.task_id} · ${question.blocking ? "Blocking" : "Nonblocking"}`;
-        this.prompt.textContent = question.question;
+        this.contextText.data = `#${question.number} · ${question.task_title} · ${question.blocking ? "Blocking" : "Nonblocking"} · `;
+        this.goTo.title = question.task_id;
+        this.prompt.replaceChildren(window.ATMarkdown ? window.ATMarkdown(question.question) : question.question);
         this.recommendation.textContent = question.recommendation ? `Recommendation: ${question.recommendation}` : "";
         this.text.value = draft.text;
         this.options.hidden = !question.options.length;
@@ -337,7 +429,9 @@
             this.refreshControls();
           });
           const label = this.element("label");
+          const number = this.options.querySelectorAll("input").length + 1;
           label.append(choice, this.element("span", option));
+          if (number <= 9) label.append(this.element("kbd", String(number), "at-question-key"));
           this.options.append(label);
         }
       }
@@ -372,6 +466,7 @@
       const key = this.key(question);
       const generation = this.generation;
       const slug = this.slug;
+      let answered = false;
       this.pending.add(key);
       draft.error = "";
       this.refreshControls();
@@ -383,6 +478,7 @@
           this.rows = this.rows.filter(row => row.number !== question.number);
           this.index = Math.min(this.index, Math.max(0, this.rows.length - 1));
           this.drafts.delete(key);
+          answered = true;
         } else if (data?.status === "queued") {
           question.status = "queued";
           question.can_answer = false;
@@ -393,6 +489,10 @@
         this.pending.delete(key);
         if (this.current(generation)) {
           this.paint();
+          if (answered && this.dialog.open) {
+            if (this.rows.length) this.focusAnswer();
+            else this.dialog.close();
+          }
           void this.refresh(true);
         }
       }

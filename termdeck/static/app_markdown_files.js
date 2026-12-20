@@ -1560,7 +1560,7 @@ Object.assign(TermdeckApp.prototype, {
     const processing = this.agentoonDesktop ? task?.processing === true : !!this.processingStates.get(this.activeId);
     const awaitingProcessing = !this.agentoonDesktop && this.historyPendingProcessing.has(this.activeId);
     const spinning = !!this.historyOpen && this.activeFileKey === null && !(this.gitReviewOpen && this.sideView === "git") &&
-      (processing || awaitingProcessing);
+      (processing || awaitingProcessing || task?.attention === true);
     this.updateHistorySendButton(spinning);
     if (indicator) indicator.classList.toggle("hidden", !spinning);
     const duration = this.$("history-thinking-duration");
@@ -1571,7 +1571,8 @@ Object.assign(TermdeckApp.prototype, {
         ? (this.processingSince.get(this.activeId) || (sessionSince > 0 ? sessionSince * 1000 : 0))
         : this.historyPendingProcessing.get(this.activeId);
       const seconds = since ? Math.max(0, Math.floor((Date.now() - since) / 1000)) : 0;
-      const text = spinning ? (since || !this.agentoonDesktop ? `Thinking ${this.formatElapsed(seconds)}` : "Thinking") : "";
+      const text = !spinning ? "" : task?.attention ? "Waiting for input in Terminal" :
+        since || !this.agentoonDesktop ? `Thinking ${this.formatElapsed(seconds)}` : "Thinking";
       if (duration.textContent !== text) duration.textContent = text;
     }
     this.renderActivityDots(this.$("history-thinking-activity"), this.activeId,
@@ -2178,6 +2179,7 @@ Object.assign(TermdeckApp.prototype, {
     this.historyStreamSessionId = sessionId;
     this.historyWsConnectStartedAt = Date.now();
     ws.onopen = () => {
+      if (this.historyWs !== ws) return;
       if (this.touchMobileLayoutEnabled()) {
         clearTimeout(this.mobileConnectionWarningTimer);
         this.mobileConnectionWarningTimer = 0;
@@ -2193,8 +2195,8 @@ Object.assign(TermdeckApp.prototype, {
       this.scheduleHistoryPendingPromptReconciliation(sessionId);
     };
     ws.onmessage = (event) => {
-      if (this.agentoonDesktop && (this.historyWs !== ws || !window.AT?.sessions?.canReadLastPage(sessionId))) return;
-      if (typeof event.data !== "string") return;
+      if (this.historyWs !== ws || typeof event.data !== "string") return;
+      if (this.agentoonDesktop && !window.AT?.sessions?.canReadLastPage(sessionId)) return;
       try {
         const message = JSON.parse(event.data);
         if (message.session_id === sessionId) this.applyHistoryStreamMessage(sessionId, message);
@@ -2254,7 +2256,7 @@ Object.assign(TermdeckApp.prototype, {
     if (!options.fromQueue) this.persistMarkdownPromptDraft(view, "", { immediate: true });
     if (this.historyOpen && this.activeId === view.sessionId) {
       this.showPromptDraft(view);
-      if (!this.touchMobileLayoutEnabled()) this.$("history-prompt")?.focus();
+      if (!this.touchMobileLayoutEnabled()) this.$("history-prompt")?.focus({ preventScroll: true });
     }
   },
 
@@ -2266,7 +2268,7 @@ Object.assign(TermdeckApp.prototype, {
     this.historyCommandResultsBySession.set(view.sessionId, results);
     const live = this.historyLiveTurnsBySession.get(view.sessionId) || this.historyTurnsBySession.get(view.sessionId) || [];
     this.applyHistoryTurns(view.sessionId, this.combineHistoryWindow(view.sessionId, live),
-      { preserveScroll: true, followLatest: true, forceRender: true });
+      { preserveScroll: true, forceRender: true });
   },
 
 
@@ -3098,7 +3100,7 @@ Object.assign(TermdeckApp.prototype, {
     const optimisticLive = this.mergePendingHistoryPrompts(sessionId, live);
     this.historyLiveTurnsBySession.set(sessionId, optimisticLive);
     this.applyHistoryTurns(sessionId, this.combineHistoryWindow(sessionId, optimisticLive),
-      { preserveScroll: true, followLatest: true });
+      { preserveScroll: true });
   },
 
 
@@ -3174,7 +3176,7 @@ Object.assign(TermdeckApp.prototype, {
       !turn.pending_id || remainingIds.has(turn.pending_id));
     this.historyLiveTurnsBySession.set(sessionId, live);
     this.applyHistoryTurns(sessionId, this.combineHistoryWindow(sessionId, live),
-      { preserveScroll: true, followLatest: true, forceRender: true });
+      { preserveScroll: true, forceRender: true });
   },
 
 
@@ -3215,7 +3217,7 @@ Object.assign(TermdeckApp.prototype, {
     if (!desktop && !options.keepDraft) this.persistMarkdownPromptDraft(view, "", { immediate: true });
     if (!desktop) this.showPromptDraft(view);
     if (this.touchMobileLayoutEnabled()) prompt.blur();
-    else prompt.focus();
+    else prompt.focus({ preventScroll: true });
     if (!view.legacyKey) this.$("status-name").textContent = "prompt queued";
     this.dispatchNextMarkdownPrompt(view);
   },
@@ -3324,10 +3326,9 @@ Object.assign(TermdeckApp.prototype, {
     }
     if (!options.fromQueue) this.recordPromptHistory(sessionId, promptText);
     if (this.historyOpen && this.activeId === sessionId) {
-      this.scrollHistoryToBottom();
       // A phone lets go of the keyboard when Send is tapped; this runs once the server answers, by
       // which time the composer may have been tapped again for the next message.
-      if (!this.touchMobileLayoutEnabled()) prompt.focus();
+      if (!this.touchMobileLayoutEnabled()) prompt.focus({ preventScroll: true });
     }
     clearTimeout(view.promptSubmitTimer);
     view.promptSubmitTimer = setTimeout(() => {
@@ -3344,29 +3345,49 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
-  recordPromptHistory(sessionId, text) {
+  async recordPromptHistory(sessionId, text) {
     const prompt = String(text || "").trim();
     if (!prompt) return;
-    const history = this.settings.prompt_history && typeof this.settings.prompt_history === "object"
-      ? this.settings.prompt_history : {};
-    const previous = Array.isArray(history[sessionId]) ? history[sessionId] : [];
-    const next = [prompt, ...previous.filter((item) => item !== prompt)].slice(0, 50);
-    this.settings.prompt_history = { ...history, [sessionId]: next };
-    this.saveSettings();
-    if (!this.$("history-prompt-history").classList.contains("hidden")) this.renderPromptHistory();
+    const body = JSON.stringify({ text: prompt });
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/prompt-history`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body, keepalive: new Blob([body]).size < 60000,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (this.activeId === sessionId && !this.$("history-prompt-history").classList.contains("hidden")) {
+        await this.loadPromptHistory(sessionId);
+      }
+    } catch (error) {
+      console.error("TermDeck could not save prompt history", error);
+    }
   },
 
 
-  renderPromptHistory() {
+  async loadPromptHistory(sessionId) {
+    const generation = (this.promptHistoryLoadGeneration || 0) + 1;
+    this.promptHistoryLoadGeneration = generation;
+    const stillOpen = () => this.promptHistoryLoadGeneration === generation && this.activeId === sessionId
+      && !this.$("history-prompt-history").classList.contains("hidden");
+    try {
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/prompt-history`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const { prompts } = await response.json();
+      if (stillOpen()) this.renderPromptHistory(prompts);
+    } catch (error) {
+      if (stillOpen()) this.renderPromptHistory([], "Could not load prompt history.");
+    }
+  },
+
+
+  renderPromptHistory(entries, emptyMessage = "No prompts sent yet.") {
     const items = this.$("history-prompt-history-items");
     if (!items) return;
     items.textContent = "";
-    const entries = Array.isArray(this.settings.prompt_history?.[this.activeId])
-      ? this.settings.prompt_history[this.activeId] : [];
     if (!entries.length) {
       const empty = document.createElement("div");
       empty.className = "history-prompt-history-empty";
-      empty.textContent = "No prompts sent yet.";
+      empty.textContent = emptyMessage;
       items.appendChild(empty);
       return;
     }
@@ -3387,13 +3408,14 @@ Object.assign(TermdeckApp.prototype, {
     const button = this.$("history-prompt-history-btn");
     if (!panel || !button || !this.historyOpen || this.activeFileKey !== null) return;
     const opening = panel.classList.contains("hidden");
-    if (opening) {
-      this.closeHistorySendMenu();
-      this.renderPromptHistory();
-    }
+    if (opening) this.closeHistorySendMenu();
     panel.classList.toggle("hidden", !opening);
     button.classList.toggle("on", opening);
     button.setAttribute("aria-expanded", String(opening));
+    if (opening) {
+      this.renderPromptHistory([], "Loading prompt history…");
+      this.loadPromptHistory(this.activeId);
+    }
   },
 
 
@@ -3423,10 +3445,18 @@ Object.assign(TermdeckApp.prototype, {
     const prompt = this.$("history-prompt");
     if (!prompt) return;
     const followCaret = prompt.selectionEnd === prompt.value.length;
+    // Measuring collapses the prompt for a moment, which hands its height to the transcript above; the
+    // transcript's scroll position is clamped to that taller box and stayed clamped once the prompt grew
+    // back, so each keystroke in a tall prompt pushed the end of the conversation under it. The position
+    // is put back afterwards: still at the end if it was there, otherwise where it was.
+    const body = this.$("history-body");
+    const bodyTop = body ? body.scrollTop : 0;
+    const bodyAtEnd = !!body && body.scrollHeight - body.clientHeight - body.scrollTop <= 2;
     prompt.style.overflowY = "hidden";
     prompt.style.height = "auto";
     prompt.style.height = `${prompt.scrollHeight + 2}px`;
     prompt.style.overflowY = prompt.scrollHeight > prompt.clientHeight + 1 ? "auto" : "hidden";
+    if (body) body.scrollTop = bodyAtEnd ? body.scrollHeight : bodyTop;
     if (followCaret) {
       prompt.scrollTop = prompt.scrollHeight;
       requestAnimationFrame(() => {
@@ -4574,7 +4604,7 @@ Object.assign(TermdeckApp.prototype, {
   captureHistoryScroll(body, turns = this.historyTurns, preferredKey = "") {
     const snapshot = {
       top: body.scrollTop,
-      atBottom: body.scrollHeight - body.clientHeight - body.scrollTop < 80,
+      atBottom: body.scrollHeight - body.clientHeight - body.scrollTop < HISTORY_BOTTOM_SLACK_PX,
       anchorIndex: -1,
       anchorKey: "",
       anchorOccurrence: 0,
@@ -4700,6 +4730,7 @@ Object.assign(TermdeckApp.prototype, {
     const preserveScroll = options.preserveScroll === true;
     const followLatest = options.followLatest === true;
     if (sessionId !== this.activeId || !this.historyOpen) return;
+    this.pendingHistorySelectionRender = null;
     this.cacheSessionModelFromHistory(sessionId, turns);
     const renderedTurns = this.filteredHistoryTurns(turns);
     const previousRenderedTurns = this.historyRenderedTurns;
@@ -4737,6 +4768,15 @@ Object.assign(TermdeckApp.prototype, {
       [previousRenderedTurns.at(-1), renderedTurns[commonPrefix]].some(turn => turn?.kind === "edit");
     const canPatchTail = !options.forceRender && preserveScroll && this.historyLoaded && previousRenderedTurns.length > 0 &&
       commonPrefix === previousRenderedTurns.length - 1 && renderedTurns.length >= previousRenderedTurns.length && !patchingCoderEdit;
+    if (preserveScroll && !options.forceRender && this.historySelectionIntersects(body)) {
+      const region = canPatchTail ? body.children[previousRenderedTurns.length - 1] || body : body;
+      if (!canAppend && this.historySelectionIntersects(region)) {
+        this.historyTurnsBySession.set(sessionId, turns);
+        this.pendingHistorySelectionRender = { sessionId, turns, options, region };
+        return;
+      }
+      if (scrollSnapshot) scrollSnapshot.atBottom = false;
+    }
     transcript?.captureEdits(body);
     this.historyOpenThinking ??= new Map();
     this.historyLoaded = true;
@@ -4800,6 +4840,26 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
+  historySelectionIntersects(element) {
+    const selection = window.getSelection();
+    return !!(element && selection && !selection.isCollapsed && selection.rangeCount &&
+      selection.getRangeAt(0).intersectsNode(element));
+  },
+
+
+  flushHistoryRenderAfterSelection() {
+    const pending = this.pendingHistorySelectionRender;
+    if (!pending) return;
+    if (pending.sessionId !== this.activeId || !this.historyOpen || this.activeFileKey !== null) {
+      this.pendingHistorySelectionRender = null;
+      return;
+    }
+    if (!this.historySelectionIntersects(pending.region)) {
+      this.applyHistoryTurns(pending.sessionId, pending.turns, pending.options);
+    }
+  },
+
+
   renderMarkdown(text) {
     if (window.marked) {
       return marked.parse(text, { breaks: true, gfm: true });
@@ -4834,6 +4894,7 @@ Object.assign(TermdeckApp.prototype, {
       anchor.rel = "noopener noreferrer";
       anchor.title = `Open ${linkText}`;
     }
+    if (!skipCode) this.joinWrappedTranscriptFilePaths(container);
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     const textNodes = [];
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -4854,13 +4915,14 @@ Object.assign(TermdeckApp.prototype, {
       if (!matches.length) continue;
       const fragment = document.createDocumentFragment();
       let offset = 0;
-      for (const match of matches) {
+      for (const [index, match] of matches.entries()) {
         fragment.appendChild(document.createTextNode(source.slice(offset, match.index)));
+        const target = skipCode ? match[0] : this.transcriptFileLinkTarget(source, match, matches[index + 1]);
         const anchor = document.createElement("a");
         anchor.className = "history-file-link";
-        anchor.href = match[0];
-        anchor.dataset.terminalFile = match[0];
-        anchor.title = `Open ${match[0]}`;
+        anchor.href = target;
+        anchor.dataset.terminalFile = target;
+        anchor.title = `Open ${target}`;
         anchor.textContent = match[0];
         fragment.appendChild(anchor);
         offset = match.index + match[0].length;
@@ -4868,6 +4930,40 @@ Object.assign(TermdeckApp.prototype, {
       fragment.appendChild(document.createTextNode(source.slice(offset)));
       node.replaceWith(fragment);
     }
+  },
+
+
+  joinWrappedTranscriptFilePaths(container) {
+    for (const br of container.querySelectorAll("br")) {
+      if (br.closest("a, code, pre")) continue;
+      const before = br.previousSibling;
+      const after = br.nextSibling;
+      if (before?.nodeType !== Node.TEXT_NODE || after?.nodeType !== Node.TEXT_NODE) continue;
+      const left = before.nodeValue.trimEnd();
+      const right = after.nodeValue.trimStart();
+      const prefix = left.match(/(?:^|[\s(])((?:~\/|\.{1,2}\/|\/)?[\w@%+=./-]+[/-])$/)?.[1];
+      const continuation = right.match(/^[\w@%+=.-]+(?:\/[\w@%+=.-]*)*/)?.[0];
+      if (!prefix?.includes("/") || !continuation ||
+          (!continuation.includes("/") && !/\.[a-z][a-z0-9]{0,7}$/i.test(continuation.replace(/[.]+$/, "")))) continue;
+      before.nodeValue = left + right;
+      br.remove();
+      after.remove();
+    }
+  },
+
+
+  transcriptFileLinkTarget(source, match, next) {
+    const raw = match[0];
+    if (!next || /^(?:~\/|\/)/.test(raw) || !/^(?:~\/|\/)/.test(next[0])) return raw;
+    const gap = source.slice(match.index + raw.length, next.index);
+    if (!/^\s*\(\s*$/.test(gap) || !/^\s*\)/.test(source.slice(next.index + next[0].length))) return raw;
+    const relative = this.parseVscodeFileLink(raw);
+    const absolute = this.parseVscodeFileLink(next[0]);
+    if (!relative || !absolute?.path.endsWith("/" + relative.path.replace(/^\.\//, ""))) return raw;
+    if (!absolute.line && relative.line) {
+      return `${next[0]}:${relative.line}${relative.column ? `:${relative.column}` : ""}`;
+    }
+    return next[0];
   },
 
 
@@ -5008,7 +5104,10 @@ Object.assign(TermdeckApp.prototype, {
       this.openSelectionContextMenu(state, { x: event.clientX, y: event.clientY }, contextKind);
     });
     document.addEventListener("auxclick", (event) => this.handleDetectedFileLinkAuxClick(event));
-    document.addEventListener("selectionchange", () => this.scheduleSelectionActions());
+    document.addEventListener("selectionchange", () => {
+      this.flushHistoryRenderAfterSelection();
+      this.scheduleSelectionActions();
+    });
     document.addEventListener("mouseup", () => this.scheduleSelectionActions());
     document.addEventListener("copy", () => this.recordDocumentSelectionCopy());
     window.addEventListener("resize", () => this.scheduleSelectionActions());

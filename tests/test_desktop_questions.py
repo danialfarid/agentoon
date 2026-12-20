@@ -137,7 +137,7 @@ class QuestionFixture(unittest.IsolatedAsyncioTestCase):
             result = work.ask_user("Choose a route", ["North", "South"], "North", blocking)
         question = Question.load(work.project, work.folder)
         self.assertIn(f"#{question.number}", result)
-        self.assertIn("silently" if blocking else "independent", result)
+        self.assertIn("Waiting" if blocking else "independent", result)
         return question
 
     async def post(self, question: Question, answer: str = "North", slug: str = "alpha", *, revision: str = "") -> Response:
@@ -175,11 +175,11 @@ class QuestionFixture(unittest.IsolatedAsyncioTestCase):
         with patch.object(QuestionStore, "bootstrap_checks", 2), self.assertRaisesRegex(ValueError, "exact task"):
             self.ask(current, "wrong-terminal")
         self.assertEqual(self.ask(current, "fresh").number, 9)
-        for interactive, expected in ((True, {"request", "respond", "cancel_request"}), (False, set())):
+        for interactive, expected in ((True, {"request", "ask", "final_answer", "answer_question", "cancel_question"}), (False, set())):
             names: set[str] = set()
             registry = SimpleNamespace(tool=lambda **_: lambda callback: names.add(callback.__name__))
             WorkTools(self.alpha, current.folder).register(registry, interactive)
-            self.assertEqual(names & {"ask_user", "cancel_question", "request", "respond", "cancel_request"}, expected)
+            self.assertEqual(names & {"ask_user", "ask", "cancel_question", "request", "respond", "final_answer", "answer_question", "cancel_request"}, expected)
         tools = CodeTools(self.alpha.root, self.alpha.config.tools, False, False, operations_only=True)
         tools.add_operations(self.alpha.root, "fresh", False)
         tools.add_reader(self.alpha.root, "fresh")

@@ -17,6 +17,7 @@ _MODEL_ID = re.compile(ID_PATTERN)
 _EFFORT = re.compile(r"[a-z]+")
 _CODEX_FAMILY = re.compile(r"gpt-([0-9]+(?:\.[0-9]+)*)-(luna|terra|sol|astra)")
 _CLAUDE_FAMILY = re.compile(r"claude-(haiku|sonnet|opus|fable)(?:-([0-9]+(?:-[0-9]+)*))?")
+_desktop_models: dict[tuple[int, str], dict[str, list[str]]] = {}
 _http_cache: dict[tuple[int, str], tuple[float, dict[str, list[str]] | None]] = {}
 
 
@@ -95,8 +96,11 @@ def _termdeck_catalog(provider: str, port: int) -> dict[str, list[str]] | None:
 def discover(provider: str, *, termdeck_port: int | None, codex_home: Path | None = None) -> dict[str, list[str]] | None:
     if provider not in {"codex", "claude"}:
         return None
-    catalog: dict[str, list[str]] | None = None
-    if provider == "codex":
+    catalog = _desktop_models.get((termdeck_port, provider)) if termdeck_port and codex_home is None else None
+    desktop = termdeck_port is not None and str(termdeck_port) == os.getenv("AGENTOON_DESKTOP_PORT")
+    if desktop and catalog is None and codex_home is None:
+        catalog = _termdeck_catalog(provider, termdeck_port)
+    if provider == "codex" and catalog is None:
         home = codex_home if codex_home is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         catalog = _codex_catalog(home / "models_cache.json")
     if catalog is None and termdeck_port is not None:

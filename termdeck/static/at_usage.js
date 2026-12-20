@@ -46,7 +46,7 @@
     #rendered = null;
     #madeInert = new Set();
     #observer = new MutationObserver(() => this.#checkNavigation());
-    #size = new ResizeObserver(() => this.#fit());
+    #size = new ResizeObserver(() => { if (this.visible) this.#cover(); });
     #main = null;
     #bar = null;
     #navigation = "";
@@ -55,8 +55,10 @@
 
     constructor(changed) {
       this.changed = changed;
-      this.button = UsageUI.button("Conversation", () => this.#toggle(), "comment-discussion");
+      this.button = UsageUI.button("Conversation", () => this.#toggle(), "quote");
       this.button.id = "at-conversation-toggle";
+      const title = window.AT?.app?.shortcutTitle?.("Conversation", "at-conversation");
+      if (title) this.button.title = title;
       this.button.setAttribute("aria-pressed", "false");
       this.button.setAttribute("aria-controls", "at-conversation");
       this.button.addEventListener("pointerdown", () => {
@@ -121,6 +123,8 @@
       }
       this.#size.observe(this.#main);
       this.#size.observe(this.#bar);
+      const composer = document.getElementById("history-composer");
+      if (composer) this.#size.observe(composer);
       this.#fit();
       this.#cover();
       this.#surface.focus({preventScroll: true});
@@ -160,23 +164,43 @@
       this.dismiss(true);
     }
 
+    // The prompt stays below the conversation, so Dan can answer without leaving it.
+    #composer() {
+      const area = document.getElementById("history-area");
+      const composer = document.getElementById("history-composer");
+      return area?.parentNode === this.#main && !area.classList.contains("hidden") && composer?.getClientRects().length ? composer : null;
+    }
+
     #fit() {
-      if (this.visible) this.#surface.style.height = `${this.#bar.offsetTop}px`;
+      if (!this.visible) return;
+      const composer = this.#composer();
+      const bottom = composer ? composer.getBoundingClientRect().top - this.#main.getBoundingClientRect().top : this.#bar.offsetTop;
+      this.#surface.style.height = `${Math.max(0, Math.min(bottom, this.#bar.offsetTop))}px`;
     }
 
     #cover() {
+      const composer = this.#composer();
+      const area = composer?.parentNode;
       for (const node of this.#madeInert) {
-        if (node.parentNode !== this.#main) {
+        if (node.parentNode !== this.#main && node.parentNode !== area || node === area) {
           node.inert = false;
           this.#madeInert.delete(node);
         }
       }
       for (const node of this.#main.children) {
-        if (node !== this.#bar && node !== this.#surface && !node.inert) {
+        if (node === area) {
+          for (const child of area.children) {
+            if (child !== composer && !child.inert) {
+              child.inert = true;
+              this.#madeInert.add(child);
+            }
+          }
+        } else if (node !== this.#bar && node !== this.#surface && !node.inert) {
           node.inert = true;
           this.#madeInert.add(node);
         }
       }
+      this.#fit();
     }
 
     #nativeDestination() {
@@ -250,7 +274,9 @@
       const heading = UsageUI.node("header");
       heading.append(UsageUI.node("strong", entry.speaker));
       if (entry.at) heading.append(time);
-      item.append(heading, UsageUI.node("span", entry.text));
+      const text = window.ATMarkdown ? window.ATMarkdown(entry.text) : UsageUI.node("span", entry.text);
+      text.classList.add("at-conversation-text");
+      item.append(heading, text);
       return item;
     }
   }
@@ -261,6 +287,8 @@
     static compact = new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 1});
     static percent = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
     static states = {in_progress: "In progress", blocked: "Blocked", backlog: "Backlog", done: "Done"};
+    static roles = {browser: "Browser", code: "Coder", domain: "Domain expert", ops: "DevOps", reader: "Reader",
+                    ux: "UX", task: "Project expert", shared: "Shared"};
     static coverage = {empty: "No bound runs", unavailable: "Usage unavailable", partial: "Partial coverage",
                        complete: "Measured usage"};
 
@@ -299,7 +327,7 @@
       this.#meters = UsageUI.node("div");
       this.#meters.id = "at-usage-meters";
 
-      this.#dialog = UsageUI.node("dialog", "", "at-usage-dialog");
+      this.#dialog = UsageUI.node("dialog", "", "at-usage-dialog at-dialog");
       this.#title = UsageUI.node("h2");
       this.#title.id = "at-usage-dialog-title";
       this.#dialog.setAttribute("aria-labelledby", this.#title.id);
@@ -308,14 +336,14 @@
       const close = UsageUI.button("Close", () => this.#dialog.close());
       close.autofocus = true;
       this.#reset = UsageUI.button("Reset usage", () => void this.#resetUsage());
-      this.#reset.title = "Start counting this task's tokens from zero again";
+      this.#reset.title = "Start counting this request's tokens from zero again";
       this.#actions = UsageUI.node("footer", "", "at-usage-actions");
       this.#actions.append(this.#reset, close);
       this.#descendants = UsageUI.node("input");
       this.#descendants.type = "checkbox";
       this.#descendants.addEventListener("change", () => this.sync());
       this.#scopeControl = UsageUI.node("label");
-      this.#scopeControl.append(this.#descendants, " Include all descendants");
+      this.#scopeControl.append(this.#descendants, " Include all child requests");
       this.#body = UsageUI.node("section", "", "at-usage-content");
       this.#body.tabIndex = 0;
       this.#body.setAttribute("aria-label", "Details");
@@ -484,13 +512,13 @@
       const shortTokens = tokens == null ? "—" : TaskInsights.compact.format(tokens);
       const shortCache = cache == null ? "—" : `${TaskInsights.percent.format(cache)}%`;
       const cacheLabel = cache == null ? "cache —" : `${shortCache} cache`;
-      const longLabel = tokens == null ? (usage === undefined ? "Task tokens" : state || "Usage unavailable")
-        : `${shortTokens} task tokens · ${cacheLabel}`;
+      const longLabel = tokens == null ? (usage === undefined ? "Request tokens" : state || "Usage unavailable")
+        : `${shortTokens} request tokens · ${cacheLabel}`;
       const shortLabel = `${shortTokens} · ${shortCache}`;
       const observed = tokens == null ? "observed tokens unavailable" : `${TaskInsights.integer.format(tokens)} observed tokens`;
       const rate = cache == null ? "cache hit rate unavailable" : `cache hit rate ${shortCache}`;
       const coverage = usage === undefined ? "loading" : (state || "usage unavailable").toLowerCase();
-      const description = `Task usage details: ${observed}; ${rate}; ${coverage}.`;
+      const description = `Request usage details: ${observed}; ${rate}; ${coverage}.`;
       if (this.#usageLong.textContent !== longLabel) this.#usageLong.textContent = longLabel;
       if (this.#usageShort.textContent !== shortLabel) this.#usageShort.textContent = shortLabel;
       if (this.#usage.title !== description) {
@@ -511,7 +539,7 @@
       const sameScope = this.#body.dataset.scope === this.#key(panel);
       const scrollTop = sameScope ? this.#body.scrollTop : 0;
       this.#body.dataset.scope = this.#key(panel);
-      this.#title.textContent = panel === "insights" ? "Project insights" : "Task usage";
+      this.#title.textContent = panel === "insights" ? "Project insights" : "Request usage";
       this.#scopeControl.hidden = this.#reset.hidden = panel !== "usage";
       this.#body.replaceChildren();
       if (!data) this.#body.append(UsageUI.node("p", data === undefined ? "Loading…" : "Unavailable"));
@@ -521,11 +549,12 @@
     }
 
     #project(data) {
-      for (const [label, values] of [["Tickets by state", data.tickets], ["Managed runs by role", data.managed_runs]]) {
+      for (const [label, values] of [["Requests by state", data.tickets], ["Agent runs by role", data.managed_runs]]) {
         this.#body.append(UsageUI.node("h3", label));
         const list = UsageUI.node("ul");
         for (const [key, count] of Object.entries(values || {})) {
-          list.append(UsageUI.node("li", `${TaskInsights.states[key] || key}: ${TaskInsights.integer.format(count)}`));
+          const name = TaskInsights.states[key] || TaskInsights.roles[key] || key;
+          list.append(UsageUI.node("li", `${name}: ${TaskInsights.integer.format(count)}`));
         }
         this.#body.append(list);
       }
@@ -534,17 +563,18 @@
     }
 
     static reasons = {
-      unbound_managed_run: "a run has no saved terminal record, so its tokens are not counted",
+      unbound_managed_run: "an agent run has no saved session record, so its tokens are not counted",
       unknown_model: "some tokens could not be matched to a model",
       missing_native_transcript: "a run's transcript file is gone",
       no_supported_usage_records: "a run's transcript has no token counts",
-      unavailable_terminal_binding: "a run's terminal record could not be verified",
-      invalid_terminal_binding: "a run's terminal record could not be verified",
-      invalid_desktop_binding: "a run's terminal record could not be verified",
-      mismatched_desktop_binding: "a run's terminal record could not be verified",
-      invalid_provider_binding: "a run's terminal record could not be verified",
-      invalid_saved_native_binding: "a run's terminal record could not be verified",
-      invalid_or_linked_receipt: "a run's terminal record could not be verified",
+      unavailable_terminal_binding: "an agent run's session record could not be verified",
+      invalid_terminal_binding: "an agent run's session record could not be verified",
+      invalid_desktop_binding: "an agent run's session record could not be verified",
+      mismatched_desktop_binding: "an agent run's session record could not be verified",
+      invalid_provider_binding: "an agent run's session record could not be verified",
+      invalid_saved_native_binding: "an agent run's session record could not be verified",
+      invalid_or_linked_receipt: "an agent run's session record could not be verified",
+      invalid_context: "some prompt counters could not be read",
       missing_usage_components: "some entries lack part of the token breakdown",
       missing_cumulative_components: "some entries lack part of the token breakdown",
     };
@@ -556,7 +586,7 @@
     // Confirmed inside the dialog: a TermDeck modal would open behind this top-layer <dialog>.
     #resetUsage() {
       const restore = [...this.#actions.childNodes];
-      const question = UsageUI.node("span", "Count this task's tokens from zero? Earlier usage is hidden, not deleted.",
+      const question = UsageUI.node("span", "Count this request's tokens from zero? Earlier usage is hidden, not deleted.",
                                     "at-usage-confirm");
       const cancel = UsageUI.button("Cancel", () => this.#actions.replaceChildren(...restore));
       const confirm = UsageUI.button("Reset", async () => {
@@ -596,21 +626,73 @@
         this.#body.append(list);
       }
       const rows = (data.models || []).map(row => [`${row.provider} · ${row.model || "Unknown model"}`, row]);
-      if (!rows.length) return;
+      if (!rows.length) return this.#breakdown(data);
       const grid = UsageUI.node("div", "", "at-usage-metrics");
-      for (const [label, row] of [["Total observed", data.totals], ...rows]) {
+      const priced = data.models.every(model => Object.hasOwn(model, "cost_usd"));
+      const totals = priced ? {...data.totals, cost_usd: data.models.every(model => Number.isFinite(model.cost_usd))
+        ? data.models.reduce((sum, model) => sum + model.cost_usd, 0) : null} : data.totals;
+      for (const [label, row] of [["Total observed", totals], ...rows]) {
         const item = UsageUI.node("section", "", "at-usage-metric");
-        item.append(UsageUI.node("h3", label), this.#metrics(row, row === data.totals ? data.models.some(model => model.provider === "claude")
+        item.append(UsageUI.node("h3", label), this.#metrics(row, row === totals ? data.models.some(model => model.provider === "claude")
           : row.provider === "claude"));
         grid.append(item);
       }
       this.#body.append(grid);
+      this.#breakdown(data);
+    }
+
+    #breakdown({roles, context}) {
+      if (roles?.length) {
+        const table = UsageUI.node("table", "", "at-usage-roles");
+        const head = table.createTHead().insertRow();
+        for (const name of ["Role", "Input", "Cache read", "Output", "Total"]) {
+          head.append(UsageUI.node("th", name));
+        }
+        const body = table.createTBody();
+        for (const role of roles) {
+          const row = body.insertRow();
+          row.append(UsageUI.node("th", TaskInsights.roles[role.role] || role.role));
+          for (const key of ["input_tokens", "cache_read_tokens", "output_tokens", "total_tokens"]) {
+            row.insertCell().textContent = role[key] == null ? "—" : TaskInsights.integer.format(role[key]);
+          }
+        }
+        this.#body.append(table);
+      }
+      if (!context?.requests) return;
+      const entries = Object.entries(context).filter(([name, size]) => name !== "requests" && size > 0)
+        .sort((a, b) => b[1] - a[1]);
+      const total = entries.reduce((sum, [, bytes]) => sum + bytes, 0);
+      const size = n => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KiB" : (n / 1048576).toFixed(1) + " MiB";
+      const section = UsageUI.node("section", "", "at-usage-breakdown");
+      section.append(UsageUI.node("h3", "Prompt content · " + size(total) + " across " +
+        TaskInsights.integer.format(context.requests) + (context.requests === 1 ? " API request" : " API requests")));
+      for (const [name, bytes] of entries) {
+        const line = UsageUI.node("div");
+        const bar = UsageUI.node("progress");
+        bar.max = total;
+        bar.value = bytes;
+        const label = name.replace(/^result:/, "Result · ");
+        bar.setAttribute("aria-label", label);
+        line.title = TaskInsights.integer.format(bytes) + " bytes";
+        line.append(UsageUI.node("span", label), bar, UsageUI.node("span", size(bytes)));
+        section.append(line);
+      }
+      section.append(UsageUI.node("p", "Includes repeated history in measured requests. Providers report token totals separately.", "at-usage-muted"));
+      this.#body.append(section);
     }
 
     #metrics(row, claude) {
       const values = UsageUI.node("dl");
       const fields = [["Tokens", row.total_tokens], ["Input", row.input_tokens],
                       ["Output", row.output_tokens], ["Cache read", row.cache_read_tokens]];
+      if (Object.hasOwn(row, "cost_usd")) {
+        values.append(UsageUI.node("dt", "Est. USD"), UsageUI.node("dd", Number.isFinite(row.cost_usd)
+          ? row.cost_usd.toLocaleString("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 2}) : "Unavailable"));
+      }
+      if (row.cache_eligible_input_tokens != null && row.cache_eligible_read_tokens != null) {
+        fields.push(["Uncached input", row.cache_eligible_input_tokens - row.cache_eligible_read_tokens]);
+      }
+      if (row.reasoning_output_tokens != null) fields.push(["Reasoning output", row.reasoning_output_tokens]);
       if (claude) fields.push(["Cache creation", row.cache_creation_tokens]);
       for (const [label, value] of fields) {
         values.append(UsageUI.node("dt", label),

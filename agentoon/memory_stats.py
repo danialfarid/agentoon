@@ -47,5 +47,5 @@ class MemoryStats:
 
     def summary(self) -> dict[str, object]:
         path = self.project.memory_path(self.folder, MEMORY)
-        return {"scope": self.scope, "characters": len(self.project.read(path)) if path.is_file() else 0,
+        return {"scope": self.scope, "characters": len(self.project.memory_log(self.folder).snapshot().text) if path.is_file() or self.project.record(self.folder) else 0,
                 "threshold": self.threshold, "history": [event.model_dump(exclude={"digest"}) for event in self.events]}

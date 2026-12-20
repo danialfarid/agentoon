@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import hashlib
 import json
 import os
@@ -18,9 +19,14 @@ from fastapi.responses import JSONResponse
 from termdeck.config import TermdeckConfig
 
 from agentoon.activity import Activity
+from agentoon.config import ROOT_SPECIALISTS
+from agentoon.context_meter import ContextMeter
 from agentoon.desktop import core
+from agentoon.desktop.pricing import ModelPricing
 from agentoon.planner.board import BoardItem
 from agentoon.planner_tasks import PlannerTasks
+from agentoon.request_tree import RequestTree
+from agentoon.storage import ProjectStore
 from agentoon.status_log import StatusLog
 from agentoon.task_description import DESCRIPTION, TICKET
 from agentoon.workspace import GOAL, SESSION, Workspace
@@ -55,7 +61,7 @@ class Segment:
             raise ValueError("Invalid native transcript byte range")
         return cls(path, limit, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def rows(self) -> Iterator[tuple[int, dict[str, object] | None]]:
+    def rows(self, start: int = 0) -> Iterator[tuple[int, dict[str, object] | None]]:
         descriptor = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -63,6 +69,7 @@ class Segment:
             if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (self.device, self.inode)
                     or info.st_size < end):
                 raise ValueError("Native source changed while opening")
+            stream.seek(start)
             while (offset := stream.tell()) < end:
                 raw = stream.readline(end - offset)
                 if not raw or not raw.endswith(b"\n"):
@@ -80,6 +87,7 @@ class Sample:
     provider: str
     model: str | None
     counts: dict[str, int]
+    summary: dict[str, object] | None = None
 
 
 @dataclass
@@ -93,6 +101,7 @@ class Counts:
     output: ClassVar[str] = "output_tokens"
     total: ClassVar[str] = "total_tokens"
     read: ClassVar[str] = "cache_read_tokens"
+    reasoning: ClassVar[str] = "reasoning_output_tokens"
     creation: ClassVar[str] = "cache_creation_tokens"
     codex_fields: ClassVar[dict[str, str]] = {
         input: input, output: output, total: total, read: "cached_input_tokens"
@@ -128,9 +137,13 @@ class Counts:
 
     @classmethod
     def summarize(cls, samples: list[Sample]) -> dict[str, object]:
+        saved = [sample.summary for sample in samples if sample.summary]
+        if saved:
+            live = [sample for sample in samples if not sample.summary]
+            return UsageReset.total(saved + ([cls.summarize(live)] if live else []))
         totals: dict[str, int | None] = {}
         coverage: dict[str, int] = {}
-        for key in (cls.input, cls.output, cls.total, cls.read, cls.creation):
+        for key in (cls.input, cls.output, cls.total, cls.read, cls.creation, cls.reasoning):
             observed = [sample.counts[key] for sample in samples if key in sample.counts]
             totals[key] = sum(observed) if observed else None
             coverage[key] = len(observed)
@@ -273,6 +286,14 @@ class CodexUsage:
             model_fields = {Counts.input, Counts.output}
             last_matches = model_fields <= verified.keys() and all(
                 verified[key] == last.get(key) for key in model_fields)
+            if last_matches:
+                usage = Counts.mapping(info["last_token_usage"])
+                write = usage.get("cache_write_input_tokens")
+                if type(write) is int and write > 0:
+                    verified[Counts.creation] = write
+                reasoning = usage.get(Counts.reasoning)
+                if type(reasoning) is int and 0 <= reasoning <= verified[Counts.output]:
+                    verified[Counts.reasoning] = reasoning
             ambiguous = self.contexts - {model}
             changed_tally = any(key in last and last[key] != verified[key]
                                 for key in model_fields & verified.keys())
@@ -289,10 +310,11 @@ class ClaudeUsage:
     """Claude records may repeat a message across streaming blocks, resumes and copied fork rows."""
 
     @classmethod
-    def parse(cls, thread: Thread, segments: tuple[Segment, ...]) -> Measurements:
-        result = Measurements()
+    def parse(cls, thread: Thread, segments: tuple[Segment, ...], start: int = 0,
+              prior: Measurements | None = None) -> Measurements:
+        result = prior or Measurements()
         for segment in segments:
-            for _, record in segment.rows():
+            for _, record in segment.rows(start):
                 if record is None:
                     result.issues.add("invalid_or_partial_record")
                     continue
@@ -348,15 +370,65 @@ class ClaudeUsage:
 
 
 class NativeUsage:
-    cache_threads: ClassVar[int] = 64
+    cache_threads: ClassVar[int] = 512
     cache_samples: ClassVar[int] = 40000
-    source_limit: ClassVar[int] = 256
+    source_limit: ClassVar[int] = 1024
 
     def __init__(self) -> None:
-        self.cache: OrderedDict[tuple[Thread, tuple[Segment, ...]], Measurements] = OrderedDict()
+        self.cache: OrderedDict[Thread, tuple[tuple[Segment, ...], Measurements]] = OrderedDict()
         self.lock: Lock = Lock()
         self.sample_count: int = 0
+        self.checkpoints: Path | None = None
         self.sources: OrderedDict[Path, tuple[Segment, bool]] = OrderedDict()
+
+    @staticmethod
+    def stamp(segments: tuple[Segment, ...]) -> list[list[int]]:
+        return [[s.device, s.inode, s.limit or 0, s.size, s.mtime, s.ctime] for s in segments]
+
+    def checkpoint_path(self, thread: Thread) -> Path | None:
+        if self.checkpoints is None:
+            return None
+        digest = hashlib.sha256(f"{thread.provider}/{thread.id}".encode()).hexdigest()
+        return ProjectStore.checked(self.checkpoints / (digest + ".json"))
+
+    def save_checkpoint(self, thread: Thread, segments: tuple[Segment, ...], result: Measurements,
+                        parser: CodexUsage | None) -> None:
+        path = self.checkpoint_path(thread)
+        if not path or "invalid_or_partial_record" in result.issues:
+            return
+        data = {"segments": self.stamp(segments), "issues": sorted(result.issues),
+                "events": [[key, row.model, row.counts] for key, row in result.samples.items()]}
+        if parser:
+            data["state"] = {"previous": parser.previous, "model": parser.model, "turn": parser.turn,
+                             "contexts": list(parser.contexts), "baseline": parser.baseline_model,
+                             "seen": list(parser.seen), "fresh": parser.fresh, "requires": parser.requires_last_usage}
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        ProjectStore.write(path, json.dumps(data, separators=(",", ":")))
+
+    def restore(self, thread: Thread, segments: tuple[Segment, ...], parser: CodexUsage | None) -> tuple[int, Measurements] | None:
+        path = self.checkpoint_path(thread)
+        if not path or not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_bytes())
+            old, new = data["segments"], self.stamp(segments)
+            if old != new and (old[:-1] != new[:-1] or old[-1][:3] != new[-1][:3] or old[-1][2]
+                               or new[-1][3] <= old[-1][3] or new[-1][5] < old[-1][5]):
+                return None
+            result = Measurements({tuple(key): Sample(thread.provider, model, values)
+                                   for key, model, values in data["events"]}, set(data["issues"]))
+            if parser:
+                state = data["state"]
+                parser.seen = {tuple(map(tuple, row)) for row in state["seen"]}
+                parser.contexts = set(state["contexts"])
+                parser.model, parser.turn = state["model"], state["turn"]
+                parser.previous, parser.baseline_model = state["previous"], state["baseline"]
+                parser.fresh, parser.requires_last_usage = state["fresh"], state["requires"]
+                parser.result = result
+            return old[-1][3], result
+        except (ValueError, KeyError, TypeError, IndexError):
+            logging.getLogger(__name__).warning("Rebuilding invalid usage checkpoint %s", path)
+            return None
 
     def measure(self, thread: Thread, directories: set[Path]) -> Measurements:
         from termdeck.agents import agent_cli
@@ -377,17 +449,34 @@ class NativeUsage:
             if not ranges or any(agent.session_id_from_path(source) != thread.id for source, _ in ranges):
                 return Measurements(issues={"invalid_native_source"})
             segments = tuple(Segment.inspect(source, limit) for source, limit in ranges)
-            key = (thread, segments)
             with self.lock:
-                if key in self.cache:
-                    self.cache.move_to_end(key)
-                    return self.cache[key]
-            result = (CodexUsage(agent, thread).parse(segments) if isinstance(agent, CodexCli)
-                      else ClaudeUsage.parse(thread, segments))
+                cached = self.cache.get(thread)
+                if cached and cached[0] == segments:
+                    self.cache.move_to_end(thread)
+                    return cached[1]
+            parser = CodexUsage(agent, thread) if isinstance(agent, CodexCli) else None
+            resumed = self.restore(thread, segments, parser)
+            if resumed:
+                offset, result = resumed
+                if parser:
+                    for position, record in segments[-1].rows(offset):
+                        if record is None:
+                            parser.gap("invalid_or_partial_record")
+                        else:
+                            parser.record(segments[-1], position, record)
+                else:
+                    ClaudeUsage.parse(thread, segments[-1:], offset, result)
+            else:
+                result = parser.parse(segments) if parser else ClaudeUsage.parse(thread, segments)
             if self.replaced_source(segments):
                 result.issues.add("source_replaced_or_truncated")
             if len(result.samples) <= self.cache_samples:
-                self.remember(key, result)
+                if not resumed or offset != segments[-1].size:
+                    try:
+                        self.save_checkpoint(thread, segments, result, parser)
+                    except OSError:
+                        logging.getLogger(__name__).exception("Could not save usage checkpoint")
+                self.remember(thread, segments, result)
             return result
         except (OSError, ValueError, RecursionError):
             return Measurements(issues={"unreadable_native_source"})
@@ -407,14 +496,15 @@ class NativeUsage:
                 self.sources.popitem(last=False)
         return broken
 
-    def remember(self, key: tuple[Thread, tuple[Segment, ...]], result: Measurements) -> None:
+    def remember(self, thread: Thread, segments: tuple[Segment, ...], result: Measurements) -> None:
         with self.lock:
-            if key in self.cache:
-                return
-            self.cache[key] = result
+            previous = self.cache.pop(thread, None)
+            if previous:
+                self.sample_count -= len(previous[1].samples)
+            self.cache[thread] = segments, result
             self.sample_count += len(result.samples)
             while len(self.cache) > self.cache_threads or self.sample_count > self.cache_samples:
-                _, removed = self.cache.popitem(last=False)
+                _, (_, removed) = self.cache.popitem(last=False)
                 self.sample_count -= len(removed.samples)
 
 
@@ -505,7 +595,7 @@ class Bindings:
 
     def collect(self, folder: Path, item: BoardItem, project: str, terminals: dict[str, dict[str, object]]) -> None:
         managed = TaskUsage.managed(item)
-        if not managed:
+        if not managed or self.project.is_request(folder):
             self.desktop_coordinator(item.id, folder, project, terminals)
         if (record := self.receipt(folder / ".coordinator.json")) is not None:
             self.coordinator(record, terminals)
@@ -514,7 +604,7 @@ class Bindings:
             allowed.add(owner)
         pending: list[dict[str, object]] = []
         saved: dict[str, set[Thread]] = defaultdict(set)
-        bound = False
+        bound = bool(self.sources)
         for directory in self.directories(folder):
             for name in self.worker_files:
                 if (receipt := self.receipt(directory / name)) is None:
@@ -606,7 +696,7 @@ class InventoryWorkspace(Workspace):
 class UsageReset:
     """A task's usage baseline: the per-model counts at the moment the user reset it."""
 
-    summed: ClassVar[tuple[str, ...]] = (Counts.input, Counts.output, Counts.total, Counts.read, Counts.creation,
+    summed: ClassVar[tuple[str, ...]] = (Counts.input, Counts.output, Counts.total, Counts.read, Counts.creation, Counts.reasoning,
                                          "events", "cache_events", "cache_eligible_input_tokens",
                                          "cache_eligible_read_tokens")
 
@@ -645,6 +735,11 @@ class UsageReset:
                 result[key] = max(0, row[key] - (before.get(key) if isinstance(before.get(key), int) else 0))
         observed, prior = row.get("observed_events") or {}, before.get("observed_events") or {}
         result["observed_events"] = {key: max(0, value - int(prior.get(key) or 0)) for key, value in observed.items()}
+        if "cost_usd" in row:
+            # A baseline saved before costs were recorded cannot tell what was spent since: unknown, not all of it.
+            spent, earlier = row.get("cost_usd"), before.get("cost_usd")
+            result["cost_usd"] = (max(0.0, spent - earlier) if isinstance(spent, (int, float)) and
+                                  isinstance(earlier, (int, float)) else None)
         return cls.percent(result)
 
     @staticmethod
@@ -660,7 +755,7 @@ class UsageReset:
         totals: dict[str, object] = {}
         for key in cls.summed:
             values = [row[key] for row in models if isinstance(row.get(key), int)]
-            totals[key] = sum(values) if values else (None if key.startswith("cache_") else 0)
+            totals[key] = sum(values) if values else (None if key.startswith("cache_") or key == Counts.reasoning else 0)
         observed: Counter[str] = Counter()
         for row in models:
             observed.update(row.get("observed_events") or {})
@@ -670,6 +765,16 @@ class UsageReset:
     @classmethod
     def since(cls, usage: dict[str, object], saved: dict[str, object], descendants: bool) -> dict[str, object]:
         baseline = saved["scopes"].get(str(descendants).lower()) or []
+        roles = []
+        context = usage.get("context", {})
+        if isinstance(baseline, dict):
+            previous = {row["role"]: row for row in baseline["roles"]}
+            for row in usage["roles"]:
+                delta = cls.minus(row, previous[row["role"]]) if row["role"] in previous else row
+                if delta["events"]:
+                    roles.append(delta)
+            context = dict(Counter(context) - Counter(baseline["context"]))
+            baseline = baseline["models"]
         before = {(row.get("provider"), row.get("model")): row for row in baseline if isinstance(row, dict)}
         models = []
         for row in usage["models"]:
@@ -677,11 +782,55 @@ class UsageReset:
             current = cls.minus(row, prior) if prior else row
             if current.get("events"):
                 models.append(current)
-        return {**usage, "models": models, "totals": cls.total(models), "reset_at": saved.get("at")}
+        return {**usage, "models": models, "totals": cls.total(models), "reset_at": saved.get("at"),
+                "roles": roles, "context": context}
+
+
+class UsageLedger:
+    @staticmethod
+    def read(directory: Path) -> dict[str, object]:
+        path = ProjectStore.checked(directory / "usage.json")
+        return json.loads(path.read_bytes()) if path.is_file() else {}
+
+    @staticmethod
+    def restore(thread: Thread, entry: dict[str, object]) -> Measurements:
+        result = Measurements(issues=set(entry["issues"]))
+        for index, model in enumerate(entry["models"]):
+            counts = {key: model[key] for key in model["observed_events"] if type(model[key]) is int}
+            result.samples[("summary", thread.provider, thread.id, index)] = Sample(
+                thread.provider, model["model"], counts, model)
+        return result
+
+    @staticmethod
+    def summary(thread: Thread, measured: Measurements) -> dict[str, object]:
+        groups: dict[str | None, list[Sample]] = defaultdict(list)
+        for raw in measured.samples.values():
+            sample = ClaudeUsage.finish(raw) if raw.provider == "claude" else raw
+            groups[sample.model].append(sample)
+        models = []
+        for model, samples in groups.items():
+            estimates = [ModelPricing.estimate(model, sample.counts) for sample in samples]
+            models.append({"model": model, **Counts.summarize(samples),
+                           "cost_usd": None if None in estimates else sum(estimates)})
+        return {"provider": thread.provider, "id": thread.id, "issues": sorted(measured.issues), "models": models}
+
+    @classmethod
+    def update(cls, directory: Path, updates: dict[str, dict[str, object]]) -> None:
+        with ProjectStore.lock(directory):
+            ledger = cls.read(directory)
+            changed = False
+            for name, entries in updates.items():
+                for key, entry in entries.items():
+                    target = ledger.setdefault(name, {})
+                    if target.get(key) != entry:
+                        target[key] = entry
+                        changed = True
+            if changed:
+                ProjectStore.write(directory / "usage.json", json.dumps(ledger, sort_keys=True, indent=2) + "\n")
 
 
 class TaskUsage:
-    managed_roles: ClassVar[frozenset[str]] = frozenset({"domain", "code", "reader", "ops"})
+    managed_roles: ClassVar[frozenset[str]] = frozenset({"domain", "code", "reader", *ROOT_SPECIALISTS})
 
     def __init__(self, server: TermdeckServer) -> None:
         self.server: TermdeckServer = server
@@ -726,27 +875,63 @@ class TaskUsage:
                 rows[record.session_id] = dict(record.to_dict())
         return rows
 
-    def rollup(self, project: Workspace, slug: str, scope: list[BoardItem]) -> dict[str, object]:
+    def rollup(self, project: Workspace, slug: str, scope: list[BoardItem], *, row_only: bool = False) -> dict[str, object]:
         terminals = self.terminals(slug)
         bindings = Bindings(project)
+        roles: dict[Thread, str] = {}
+        sample_roles: dict[tuple[str | int, ...], str] = {}
+        persisted: dict[Thread, dict[str, object]] = {}
+        ledgers: dict[Path, dict[str, object]] = {}
+        if project.store:
+            self.native.checkpoints = TermdeckConfig.DATA_DIR / "agentoon-usage-cache"
+        context: Counter[str] = Counter()
         for item in scope:
-            bindings.collect(self.task(project, item.id), item, slug, terminals)
+            local = Bindings(project)
+            local.collect(self.task(project, item.id), item, slug, terminals)
+            kind = item.extra["kind"]
+            if kind == "task":
+                role = "domain" if item.parent_id or item.extra.get("owner") not in {None, "."} else "coordinator"
+            else:
+                role = {**ROOT_SPECIALISTS, "code": "coder"}.get(kind, kind)
+            if project.store and (directory := project.store.paths.get(item.id)):
+                if directory not in ledgers:
+                    ledgers[directory] = UsageLedger.read(directory)
+                entries = ledgers[directory].get(item.id, {})
+                if entries:
+                    local.issues.discard("unbound_managed_run")
+                for entry in entries.values():
+                    thread = Thread(entry["provider"], entry["id"])
+                    persisted[thread] = entry
+                    local.sources.setdefault(thread, set())
+            bindings.issues.update(local.issues)
+            for thread, directories in local.sources.items():
+                bindings.sources[thread].update(directories)
+                roles[thread] = role if roles.get(thread, role) == role else "shared"
+            try:
+                context.update(ContextMeter(project.root, item.id).counts())
+            except (OSError, ValueError):
+                bindings.issues.add("invalid_context")
         issues = bindings.issues.copy()
         samples: dict[tuple[str | int, ...], Sample] = {}
         threads_with_usage = 0
         for thread, directories in bindings.sources.items():
-            measured = self.native.measure(thread, directories)
+            measured = self.native.measure(thread, directories) if directories else Measurements()
+            if not measured.samples and thread in persisted:
+                measured = UsageLedger.restore(thread, persisted[thread])
             issues.update(measured.issues)
             if any(sample.counts for sample in measured.samples.values()):
                 threads_with_usage += 1
             else:
                 issues.add("no_supported_usage_records")
             for key, sample in measured.samples.items():
+                role = roles[thread]
+                sample_roles[key] = role if sample_roles.get(key, role) == role else "shared"
                 samples[key] = (ClaudeUsage.combine(samples.get(key), sample, issues)
-                                if thread.provider == "claude" else sample)
+                                if thread.provider == "claude" and not sample.summary else sample)
         groups: dict[tuple[str, str | None], list[Sample]] = defaultdict(list)
-        for raw in samples.values():
-            sample = ClaudeUsage.finish(raw) if raw.provider == "claude" else raw
+        by_role: dict[str, list[Sample]] = defaultdict(list)
+        for key, raw in samples.items():
+            sample = ClaudeUsage.finish(raw) if raw.provider == "claude" and not raw.summary else raw
             if sample.model is None:
                 issues.add("unknown_model")
             expected = {Counts.input, Counts.output, Counts.total, Counts.read}
@@ -756,13 +941,28 @@ class TaskUsage:
                 issues.add("missing_usage_components")
             if sample.counts:
                 groups[(sample.provider, sample.model)].append(sample)
+                by_role[sample_roles[key]].append(sample)
         results = [sample for group in groups.values() for sample in group]
         coverage = ("partial" if issues else "complete") if results else (
             "unavailable" if issues or bindings.sources else "empty")
+        def cost(model: str | None, group: list[Sample]) -> float | None:
+            estimates = [sample.summary["cost_usd"] if sample.summary else ModelPricing.estimate(model, sample.counts)
+                         for sample in group]
+            return None if None in estimates else sum(value for value in estimates if value is not None)
+
+        if row_only:
+            models = []
+            for (provider, model), group in groups.items():
+                models.append({"provider": provider, "model": model, "cost_usd": cost(model, group), **self.row_counts(group)})
+            complete = coverage == "complete" and all(row["cost_usd"] is not None for row in models)
+            total = sum(row["cost_usd"] for row in models) if complete else None
+            return {"id": scope[0].id, "coverage": coverage, "cost_usd": total, "models": models,
+                    **self.row_counts(results)}
         return {"coverage": coverage, "issues": sorted(issues), "threads": len(bindings.sources),
                 "threads_with_usage": threads_with_usage, "tasks": len(scope),
-                "totals": Counts.summarize(results),
-                "models": [{"provider": provider, "model": model, **Counts.summarize(group)}
+                "totals": Counts.summarize(results), "context": dict(context),
+                "roles": [{"role": role, **Counts.summarize(group)} for role, group in sorted(by_role.items())],
+                "models": [{"provider": provider, "model": model, "cost_usd": cost(model, group), **Counts.summarize(group)}
                            for (provider, model), group in sorted(groups.items(),
                                                                   key=lambda pair: (pair[0][0], pair[0][1] or ""))]}
 
@@ -772,6 +972,8 @@ class TaskUsage:
             folder = project.task(name)
             if project.task_name(folder) != name:
                 raise ValueError("Noncanonical task")
+            if project.record(folder):
+                return folder
             sources = [project.checked((folder / key).relative_to(project.root)) for key in (GOAL, project.ticket_file(folder).name, DESCRIPTION)]
         except ValueError:
             raise HTTPException(422, "Use an exact canonical task ID") from None
@@ -804,10 +1006,61 @@ class TaskUsage:
         project = core.workspace(self.server, slug)
         folder = self.task(project, name)
         try:
-            entries = Activity(folder).history(StatusLog(project, name))
+            entries = Activity(project.runtime(folder)).history(StatusLog(project, name))
         except (OSError, ValueError):
             raise HTTPException(409, "Could not read the project status log") from None
         return self.respond({"project": slug, "task": name, "entries": entries})
+
+    @staticmethod
+    def row_counts(samples: list[Sample]) -> dict[str, int]:
+        incoming = sum(sample.counts.get(Counts.input, 0) for sample in samples)
+        outgoing = sum(sample.counts.get(Counts.output, 0) for sample in samples)
+        return {"input_tokens": incoming, "cached_input_tokens": sum(sample.counts.get(Counts.read, 0) for sample in samples),
+                "output_tokens": outgoing, "total_tokens": incoming + outgoing}
+
+    @staticmethod
+    def usage_row(project: Workspace, folder: Path, parent: str | None = None) -> BoardItem:
+        kind, packages = project.task_ownership(folder)
+        owner = project.task_owner(folder)
+        extra = {"kind": kind, "owner": str(owner.relative_to(project.root))}
+        if kind in TaskUsage.managed_roles:
+            try:
+                extra["owner_root"] = str(project.source_root(packages[0]) if packages else owner)
+            except (OSError, ValueError):
+                extra["owner_root"] = str(project.root)
+        return BoardItem(id=project.task_name(folder), title=folder.name, status="in_progress",
+                         parent_id=parent, extra=extra)
+
+    @classmethod
+    def usage_scope(cls, project: Workspace, name: str, descendants: bool) -> list[BoardItem]:
+        start = cls.task(project, name)
+        try:
+            tree = RequestTree(project)
+            if start not in tree.requests.values():
+                raise HTTPException(404, "Task not found")
+            parent = project.requester(start)
+            rows = [cls.usage_row(project, start, project.task_name(parent) if parent else None)]
+            seen = {start}
+            pending = [start]
+            while pending:
+                folder = pending.pop()
+                for child in tree.children.get(folder, []):
+                    if child in seen:
+                        raise ValueError("Circular request relationship")
+                    seen.add(child)
+                    row = cls.usage_row(project, child, project.task_name(folder))
+                    if descendants or cls.managed(row):
+                        rows.append(row)
+                        pending.append(child)
+            return rows
+        except (FileNotFoundError, PermissionError, ValueError, KeyError):
+            raise HTTPException(409, "Could not read the selected project's request tree") from None
+
+    def request_usage(self, request: Request) -> JSONResponse:
+        slug, name = self.param(request, "project"), self.param(request, "id")
+        project = core.workspace(self.server, slug)
+        row = self.usage_row(project, self.task(project, name))
+        return self.respond(self.rollup(project, slug, [row], row_only=True))
 
     def usage(self, request: Request) -> JSONResponse:
         slug, name = self.param(request, "project"), self.param(request, "task")
@@ -816,8 +1069,12 @@ class TaskUsage:
             raise HTTPException(422, "descendants must be true or false")
         descendants = raw in ("true", "1")
         project = core.workspace(self.server, slug)
-        self.task(project, name)
-        scope = self.scope(self.inventory(project), name, descendants)
+        tickets = getattr(request.app.state, "agentoon_tickets", None)
+        rows = tickets.recent_rows(slug, project.root) if tickets else None
+        if rows and any(row.id == name for row in rows):
+            scope = self.scope(rows, name, descendants)
+        else:
+            scope = self.usage_scope(project, name, descendants)
         usage = self.rollup(project, slug, scope)
         if (saved := UsageReset.read(project, name)) is not None:
             usage = UsageReset.since(usage, saved, descendants)
@@ -832,8 +1089,10 @@ class TaskUsage:
         project = core.workspace(self.server, slug)
         self.task(project, name)
         items = self.inventory(project)
-        scopes = {str(flag).lower(): self.rollup(project, slug, self.scope(items, name, flag))["models"]
-                  for flag in (False, True)}
+        scopes = {}
+        for flag in (False, True):
+            usage = self.rollup(project, slug, self.scope(items, name, flag))
+            scopes[str(flag).lower()] = {key: usage[key] for key in ("models", "roles", "context")}
         UsageReset.write(project, name, scopes)
         return self.respond({"project": slug, "task": name, "reset": True})
 
@@ -854,7 +1113,9 @@ class TaskUsage:
 
 def install(app: FastAPI, server: TermdeckServer) -> None:
     routes = TaskUsage(server)
+    app.state.agentoon_usage = routes
     app.add_api_route("/api/at/status", routes.status, methods=["GET"])
+    app.add_api_route("/api/at/request-usage", routes.request_usage, methods=["GET"])
     app.add_api_route("/api/at/usage", routes.usage, methods=["GET"])
     app.add_api_route("/api/at/usage/reset", routes.reset, methods=["POST"])
     app.add_api_route("/api/at/insights", routes.insights, methods=["GET"])

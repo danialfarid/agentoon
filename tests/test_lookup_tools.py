@@ -90,7 +90,7 @@ class LookupToolsTest(unittest.TestCase):
         for kind in ('task', 'ops', 'reader'):
             tools = runner.code_tools(self.context(kind), self.task)
             self.assertTrue(tools.mcp_only)
-            self.assertIn('shell_tool', Providers.arguments(Route(provider='codex', name='x', effort='high'), False, tools))
+            self.assertNotIn('shell_tool', Providers.arguments(Route(provider='codex', name='x', effort='high'), False, tools))
             claude = Providers.arguments(Route(provider='claude', name='x', effort='high'), False, tools)
             self.assertEqual(claude[claude.index('--tools') + 1], '')
         tools = runner.code_tools(self.context('code', '@sibling'), self.task)

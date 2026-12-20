@@ -120,6 +120,8 @@ class ConversationView:
             events = log.entries()
         except (ValueError, OSError) as error:
             raise HTTPException(409, "Unable to read this conversation log") from error
+        recorded = {event.model_dump_json() for event in events}
+        additions: list[Message] = []
         echoes = Counter((event.kind == "response", event.echo) for event in events if event.echo)
         questions = Counter(event.text.partition("\nRecommended: ")[0] for event in events
                             if event.speaker.startswith("Question #"))
@@ -142,10 +144,13 @@ class ConversationView:
                     match = (message.kind == "assistant", Message.fingerprint(message.text))
                     if echoes[match]:
                         echoes[match] -= 1
-                    else:
+                    elif message.model_dump_json() not in recorded:
+                        additions.append(message)
                         events.append(message)
         finally:
             TurnBuilder.full_messages.reset(token)
+        if additions and not getattr(getattr(self.sessions.server, "access_control", None), "read_only", False):
+            log.capture(additions)
         events.sort(key=attrgetter("at"))
         entries = [event.model_dump(exclude={"echo"}) for event in events]
         return JSONResponse({"project": ticket.project, "task": ticket.id, "entries": entries, "partial": missing},

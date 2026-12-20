@@ -1,5 +1,4 @@
 :where([data-agentoon-desktop]) {
-  --at-text-size: 15px;
   --at-primary-fill: linear-gradient(155deg, color-mix(in srgb, var(--accent) 84%, white), var(--accent));
   --at-primary-ink: var(--bg);
   --at-radius: 8px;
@@ -20,13 +19,11 @@
 
 :where([data-agentoon-desktop]) :where(#at-sidebar, #at-settings-panel, .at-ticket-form,
     .at-ticket-description, .at-sidebar-popup, .at-surface, #at-questions-dialog, .at-usage-dialog) {
-  --system-font-size: var(--at-text-size);
-  font-size: var(--at-text-size);
+  font-size: var(--system-font-size);
   scrollbar-color: var(--scroll-thumb) transparent;
 }
 
-:where(#at-settings button, button#at-settings, #at-settings-panel button,
-    #at-settings-panel input, #at-settings-panel select) {
+:where(#at-settings-panel button, #at-settings-panel input, #at-settings-panel select) {
   padding: .35em .58em;
   border: 1px solid var(--border);
   border-radius: var(--at-radius);
@@ -37,15 +34,14 @@
   max-width: 100%;
 }
 
-:where(#at-settings button, button#at-settings, #at-settings-panel button) { cursor: pointer; }
-:where(#at-settings button, button#at-settings, #at-settings-panel button):enabled:hover,
-:where(#at-settings button, button#at-settings)[aria-expanded="true"] {
+:where(#at-settings-panel button) { cursor: pointer; }
+:where(#at-settings-panel button):enabled:hover {
   color: var(--accent);
   border-color: var(--active-border);
   background: var(--active-bg);
 }
 :where(#at-settings-panel) :disabled { cursor: default; opacity: .72; }
-:where(#at-settings button, button#at-settings, #at-settings-panel *):focus-visible,
+:where(#at-settings-panel *):focus-visible,
 :where([data-agentoon-desktop]) .at-primary:focus-visible,
 :where([data-agentoon-desktop]) .at-ticket-form button.at-ticket-primary:focus-visible,
 :where([data-agentoon-desktop] #at-questions-dialog) button[type=submit]:focus-visible {
@@ -83,7 +79,7 @@
   box-shadow: 0 10px 36px #0006;
   overflow-wrap: anywhere;
 }
-#at-settings-panel :is(header, .at-controls, label, .at-machine):not([hidden]) {
+#at-settings-panel :is(header, .at-controls, label):not([hidden]) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -91,22 +87,16 @@
   gap: .4em;
 }
 #at-settings-panel header { margin-bottom: .75em; }
-#at-settings-panel header button { font-size: 1.15em; padding: .1em .5em; }
-#at-settings-panel :is(fieldset, [data-preferences], [data-recovery]):not([hidden]) {
+#at-settings-panel header [data-close] { font-size: 1.15em; padding: .1em .5em; }
+#at-settings-panel .at-settings-heading { display: grid; gap: .15em; min-width: 0; }
+#at-settings-panel [data-project-context] { color: var(--dim); font-size: .85em; }
+#at-settings-panel fieldset:not([hidden]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: .65em;
   border: 0;
   min-width: 0;
 }
-#at-settings-panel :is([data-preferences], .at-machine) {
-  padding-top: .75em;
-  border-top: 1px solid var(--border);
-}
-#at-settings-panel .at-machine { margin-top: .8em; }
-#at-settings-panel .at-machine:not(:has(#stat-text:not(.hidden))) { display: none; }
-#at-settings-panel #bottombar-stats { max-width: 100%; overflow-x: auto; }
-#at-settings-panel input[type=number] { width: 5em; }
 #at-settings-panel p { color: color-mix(in srgb, var(--text) 75%, var(--dim)); font-size: .9em; }
 #at-settings-panel output { color: var(--accent); user-select: text; }
 #at-settings-panel :is(p, output, .at-folders, [role=status]):empty { display: none; }
@@ -130,7 +120,7 @@
 #at-settings-panel.at-prompt-editor { width: min(44em, calc(100vw - 16px)); }
 #at-settings-panel.at-prompt-editor :is(textarea, pre) {
   box-sizing: border-box;
-  font: .91em/1.55 ui-monospace, monospace;
+  font: var(--code-font-size)/1.55 ui-monospace, monospace;
   color: var(--text);
   background: var(--bg);
   border: 1px solid var(--border);

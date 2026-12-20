@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from pydantic import Field
 
-from agentoon.config import CONFIG, Schema, Text
+from agentoon.config import CONFIG, ROOT_SPECIALISTS, Schema, Text
 from agentoon.instructions import Instructions
 from agentoon.project_map import ProjectMap
 from agentoon.providers import Providers
@@ -109,8 +109,8 @@ class TaskArchive:
                                             for line in pair[KNOWLEDGE].splitlines()):
                 continue
             kind, packages = self.project.task_ownership(folder)
-            if kind == "ops":
-                owners = {"ops": self.project.checked(Path(".agentoon", "ops"))}
+            if kind in ROOT_SPECIALISTS:
+                owners = {kind: self.project.checked(Path(".agentoon", kind))}
             elif packages and kind in {"domain", "code", "reader"}:
                 owners = {name: domains[name] for name in packages if name in domains}
             elif (owner := self.project.task_owner(folder)) != self.project.root:

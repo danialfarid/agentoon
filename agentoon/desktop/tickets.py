@@ -13,6 +13,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from functools import cached_property
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType
@@ -25,10 +26,11 @@ from fastapi.responses import JSONResponse
 from pydantic import ConfigDict, Field, ValidationError
 
 from agentoon.board import Board, BoardAction
-from agentoon.config import CONFIG, Schema, Text
+from agentoon.config import CONFIG, RequestPermission, Schema, Text
 from agentoon.planner.board import BoardItem
 from agentoon.planner_tasks import PlannerTasks
 from agentoon.project_map import ProjectMap
+from agentoon.request_tree import RequestTree
 from agentoon.task_description import COMPLETION_NOTE_LIMIT, DESCRIPTION, TICKET, CalendarDate, Size, TaskDescription, Title
 from agentoon.workspace import GOAL, REQUEST_TICKET, SESSION, Workspace
 
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
 
 class TicketCreate(Schema):
+    permission: RequestPermission | None = None
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=False)
     description: Title
     goal: Text
@@ -81,7 +84,22 @@ class MarkdownTicketBoard(Board):
 
 
 class DesktopWorkspace(Workspace):
-    """Do not let project discovery expose unverified standalone coordinator markers."""
+    """Cache task locations only for the lifetime of one board snapshot."""
+
+    def __init__(self, root: Path, *, termdeck_port: int) -> None:
+        super().__init__(root, termdeck_port=termdeck_port)
+        self.bases: dict[Path, Path | None] = {}
+        self.tasks: dict[str, Path] = {}
+
+    def task_base(self, folder: Path) -> Path | None:
+        if folder not in self.bases:
+            self.bases[folder] = super().task_base(folder)
+        return self.bases[folder]
+
+    def task(self, name: str) -> Path:
+        if name not in self.tasks:
+            self.tasks[name] = super().task(name)
+        return self.tasks[name]
 
     def read(self, path: Path) -> str:
         if path.name == ".coordinator.json":
@@ -412,6 +430,8 @@ class TicketIdentities:
                 if binding and binding.project == ticket.project and (binding.root, binding.id) == ticket.key:
                     current = binding.current
                     item.extra["coordinator"] = current.session_id
+                    item.extra["agent_model"] = current.route.name
+                    item.extra["agent_effort"] = current.route.effort
             if not evidence:
                 continue
             try:
@@ -425,6 +445,22 @@ class TicketIdentities:
             if kind in {"codex", "claude"}:
                 item.extra["agent_kind"] = kind
         return coordinators
+
+    def owners(self) -> dict[str, str]:
+        """Search display only: each native session ID or provider:conversation claimed by exactly one request."""
+        root, project = str(self.tasks.project.root), self.tasks.slug
+        requests: dict[Path, str] = {}
+        for ticket in self.tasks.tickets.values():
+            requests[ticket.folder] = requests[ticket.folder / self.sessions.LegacyCoordinator.MARKER] = ticket.id
+        for path, binding in self.bindings.items():
+            if binding and (binding.root, binding.project) == (root, project):
+                requests[path] = binding.id
+        owners: dict[str, str] = {}
+        for key, sources in self.claims.items():
+            ids = {requests.get(source) for source in sources}
+            if len(ids) == 1 and (owner := ids.pop()):
+                owners[key if isinstance(key, str) else ":".join(key)] = owner
+        return owners
 
 
 class DoneTicket(Schema):
@@ -483,6 +519,30 @@ class LifecycleSessions:
         self.lookup: SessionLookup = lookup
         self.sessions: ModuleType = routes.sessions
         self.closed: list[Record] | None = None
+        self.claims: list[tuple[Path, bool, tuple[WorkerReceipt, ...]]] | None = None
+
+    @cached_property
+    def generations(self) -> tuple[Generation, ...]:
+        return tuple(self.sessions.Bindings.generations())
+
+    def check_other_claims(self, ownership: ReceiptOwnership, sid: str, thread: Thread) -> None:
+        marker = self.lookup.legacy.MARKER
+        if self.claims is None:
+            claims = []
+            for folder, files in ownership.all_tickets():
+                receipts = ()
+                if (folder / ".turns").is_dir() or set(self.sessions.WorkerReceipt.NAMES).intersection(files):
+                    receipts = tuple(ownership.receipts(folder))
+                if marker in files or receipts:
+                    claims.append((folder, marker in files, receipts))
+            self.claims = claims
+        for folder, legacy, receipts in self.claims:
+            if folder == ownership.ticket.folder:
+                continue
+            if legacy and self.lookup.legacy.claims(folder / marker, sid, thread):
+                raise HTTPException(409, self.uncertain)
+            if any(r.native_id == sid or thread in (r.thread, r.fingerprint_thread) for r in receipts):
+                raise HTTPException(409, self.uncertain)
 
     def native_row(self, ticket: Ticket, sid: str, generation: Generation | None = None) -> tuple[ManagedSession | None, Record | None]:
         if self.closed is None:
@@ -528,22 +588,13 @@ class LifecycleSessions:
         sid = generation.session_id
         thread = generation.route.provider, generation.agent_session_id
         owners = sum(other.session_id == sid or (other.route.provider, other.agent_session_id) == thread
-                     for other in self.sessions.Bindings.generations())
+                     for other in self.generations)
         session, native = self.native_row(ticket, sid, generation)
         if owners != 1 or not native or session is not view.session:
             raise HTTPException(409, self.uncertain)
         ownership = self.sessions.ReceiptOwnership(ticket)
-        if any(receipt.native_id == sid or thread in (receipt.thread, receipt.fingerprint_thread)
-               for receipt in ownership.other_receipts()):
-            raise HTTPException(409, self.uncertain)
-        self.require_no_legacy_claim(ownership, sid, thread)
+        self.check_other_claims(ownership, sid, thread)
         return self.local(ticket, native, session, binding.model_dump_json(), role="coordinator")
-
-    def require_no_legacy_claim(self, ownership: ReceiptOwnership, sid: str, thread: Thread) -> None:
-        for folder, files in ownership.other_tickets():
-            if (self.lookup.legacy.MARKER in files
-                    and self.lookup.legacy.claims(folder / self.lookup.legacy.MARKER, sid, thread)):
-                raise HTTPException(409, self.uncertain)
 
     def worker_receipts(self, ticket: Ticket) -> list[WorkerReceipt]:
         ownership = self.sessions.ReceiptOwnership(ticket)
@@ -600,7 +651,7 @@ class LifecycleSessions:
                     continue
                 raise HTTPException(409, self.uncertain)
             ownership.require_exclusive((receipt,), (native,))
-            self.require_no_legacy_claim(ownership, actual, (row["agent_kind"], row["agent_session_id"]))
+            self.check_other_claims(ownership, actual, (row["agent_kind"], row["agent_session_id"]))
             agent = self.local(ticket, native, session, json.dumps(receipt.data, sort_keys=True))
             prior = agents.get(actual)
             if prior is None or receipt.fingerprint_thread:
@@ -637,6 +688,13 @@ class TicketRoutes:
         self.server: "TermdeckServer" = server
         self.reads: dict[str, tuple[asyncio.Task[JSONResponse], asyncio.Event]] = {}
         self.lifecycle: LifecycleRoutes
+        self.usage_rows: dict[str, tuple[Path, float, list[BoardItem]]] = {}
+
+    def recent_rows(self, project: str, root: Path) -> list[BoardItem] | None:
+        entry = self.usage_rows.get(project)
+        if entry and entry[0] == root and time.monotonic() - entry[1] < 6:
+            return entry[2]
+        return None
 
     def workspace(self, project: str) -> Workspace:
         from agentoon.desktop import core
@@ -686,7 +744,7 @@ class TicketRoutes:
                        for item in (workspace.ticket_file(folder).name, DESCRIPTION, GOAL, CONFIG)]
         except ValueError:
             raise HTTPException(422, "Invalid task ID") from None
-        if not any(path.is_file() for path in sources[:3]):
+        if not workspace.record(folder) and not any(path.is_file() for path in sources[:3]):
             raise HTTPException(404, "Task not found")
         return folder
 
@@ -728,6 +786,25 @@ class TicketRoutes:
         tasks = DesktopTasks(workspace, project, sessions)
         items = tasks.items()
         return items, TicketIdentities(tasks, self.server).apply(items)
+
+    def session_owners(self, project: str) -> dict[str, str]:
+        workspace = self.workspace(project)
+        if not getattr(self.server, "desktop_mode", False):
+            return {}
+        tasks = DesktopTasks(workspace, project, import_module("agentoon.desktop.sessions"))
+        tasks.items()
+        identities = TicketIdentities(tasks, self.server)
+        identities.collect_claims()
+        return identities.owners()
+
+    async def sessions(self, request: Request) -> JSONResponse:
+        """Which request owns each session, so the request search can put transcript hits on request rows."""
+        project = self.project_slug(request)
+        try:
+            owners = await asyncio.to_thread(self.session_owners, project)
+        except (FileNotFoundError, PermissionError, ValueError):
+            raise HTTPException(409, "Could not read the sessions of this project's requests") from None
+        return JSONResponse({"owners": owners}, headers={"Cache-Control": "no-store"})
 
     @staticmethod
     def activity_items(items: list[BoardItem], coordinators: set[str]) -> list[BoardItem]:
@@ -789,6 +866,11 @@ class TicketRoutes:
             board, items, domains, order, coordinators = await asyncio.to_thread(self.read, project)
         except (FileNotFoundError, PermissionError, ValueError):
             raise HTTPException(409, "Could not read tickets or preferences for this project") from None
+        self.usage_rows[project] = board.project.root, time.monotonic(), [
+            BoardItem(id=item.id, parent_id=item.parent_id, title="", status=item.status,
+                      extra={key: item.extra[key] for key in ("kind", "owner", "owner_root") if key in item.extra})
+            for item in items
+        ]
         activity_items = self.activity_items(items, coordinators)
         observations = self.observations(project, activity_items)
         return await asyncio.to_thread(self.response, board, items, domains, order, observations, activity_items)
@@ -814,6 +896,7 @@ class TicketRoutes:
                 return response
 
     def invalidate(self, project: str) -> None:
+        self.usage_rows.pop(project, None)
         if entry := self.reads.pop(project, None):
             entry[1].set()
 
@@ -907,7 +990,7 @@ class TicketDonePlan:
             raise HTTPException(409, LifecycleSessions.uncertain)
         source = ws.source_root(packages[0]) if packages and role != "task" else ws.root
         return self.routes.sessions.Ticket(ws, self.project, name, folder, role, role == "task" or ws.is_request(folder),
-                                           not (folder / GOAL).is_file(), tuple(dict.fromkeys((source, ws.root))))
+                                           ws.record(folder) is None and not (folder / GOAL).is_file(), tuple(dict.fromkeys((source, ws.root))))
 
     def discover(self, name: str, reserved: frozenset[tuple[str, str]]) -> DoneScope:
         ws = self.workspace
@@ -921,7 +1004,8 @@ class TicketDonePlan:
         folders: list[tuple[object, ...]] = []
         runner_pids: set[int] = set()
         verified_runner_pids: set[int] = set()
-        for directory, children, files in os.walk(selected, onerror=self.unreadable):
+        walk = [(selected, [], [])] if ws.record(selected) else os.walk(selected, onerror=self.unreadable)
+        for directory, children, files in walk:
             folder = Path(directory)
             children[:] = sorted(child for child in children if not child.startswith("."))
             if any((folder / child).is_symlink() for child in children):
@@ -946,7 +1030,7 @@ class TicketDonePlan:
             owners.add(ticket.key)
             if ticket.key not in reserved and self.routes.in_flight(ticket.key):
                 raise HTTPException(409, LifecycleSessions.busy)
-            if any(self.routes.sessions.Ticket.lock_held(folder / lock)
+            if any(self.routes.sessions.Ticket.lock_held(ws.runtime(folder) / lock)
                    for lock in (".state.lock", ".chat.lock", ".question.lock")):
                 raise HTTPException(409, LifecycleSessions.busy)
             owned = self.evidence.workers(ticket, receipts)
@@ -960,11 +1044,11 @@ class TicketDonePlan:
                 if agent.key in agents:
                     raise HTTPException(409, LifecycleSessions.uncertain)
                 agents[agent.key] = agent
-            folders.append((*self.identity(folder), role))
+            folders.append((*self.identity(ws.root if ws.record(folder) else folder), role))
         if runner_pids - verified_runner_pids:
             raise HTTPException(409, LifecycleSessions.uncertain)
         root = self.identity(ws.root)
-        identity = (self.project, str(ws.root), root, self.target_identity(selected), tuple(folders))
+        identity = (self.project, str(ws.root), root, self.target_identity(selected, ws), tuple(folders))
         return DoneScope(target, ws.description(selected) or selected.name, identity, frozenset(owners),
                          tuple(agents[key] for key in sorted(agents)))
 
@@ -983,7 +1067,10 @@ class TicketDonePlan:
         return state.st_dev, state.st_ino, getattr(state, "st_birthtime", 0)
 
     @classmethod
-    def target_identity(cls, folder: Path) -> tuple[object, ...]:
+    def target_identity(cls, folder: Path, workspace: Workspace | None = None) -> tuple[object, ...]:
+        if workspace and workspace.store and (record := workspace.record(folder)):
+            rows = workspace.store.read(workspace.stored(folder))
+            return (record.id, next(row.model_dump_json() for row in rows if row.id == record.id))
         for name in (REQUEST_TICKET, TICKET, DESCRIPTION, GOAL):
             source = folder / name
             if source.is_file():
@@ -994,6 +1081,13 @@ class TicketDonePlan:
                     revision = hashlib.file_digest(stream, "sha256").hexdigest()
                 return (*cls.identity(folder), revision)
         raise FileNotFoundError(folder)
+
+
+@dataclass
+class Discovery:
+    name: str
+    reserved: frozenset[tuple[str, str]]
+    result: DoneScope | HTTPException | None = None
 
 
 class LifecycleRoutes:
@@ -1011,6 +1105,8 @@ class LifecycleRoutes:
         self.active: set[tuple[str, str]] = set()
         self.stopping: set[tuple[str, str]] = set()
         self.sessions: ModuleType | None = None
+        self.reads: dict[str, tuple[list[Discovery], asyncio.Task[None]]] = {}
+        self.trees: dict[str, asyncio.Task[RequestTree]] = {}
 
     def access(self, request: Request) -> None:
         if not getattr(self.server, "desktop_mode", False) or self.server.manager is None:
@@ -1066,9 +1162,42 @@ class LifecycleRoutes:
             raise HTTPException(409, LifecycleSessions.uncertain)
         return view
 
+    def discover_batch(self, slug: str, reads: list[Discovery]) -> None:
+        if len(reads) == 1:
+            read = reads[0]
+            read.result = self.discover(slug, read.name, read.reserved)
+            return
+        planner = TicketDonePlan(self, self.tickets.workspace(slug), slug)
+        for read in reads:
+            try:
+                read.result = planner.discover(read.name, read.reserved)
+            except HTTPException as error:
+                read.result = error
+
+    async def read_plans(self, slug: str) -> None:
+        await asyncio.sleep(0.01)
+        reads, _ = self.reads.pop(slug)
+        await asyncio.to_thread(self.discover_batch, slug, reads)
+
+    async def read_tree(self, slug: str) -> RequestTree:
+        await asyncio.sleep(0.01)
+        self.trees.pop(slug)
+        workspace = await asyncio.to_thread(self.tickets.workspace, slug)
+        return await asyncio.to_thread(RequestTree, workspace)
+
     async def plan(self, slug: str, name: str, reserved: frozenset[tuple[str, str]] = frozenset()) -> DoneScope:
         self.lookup()
-        scope = await asyncio.to_thread(self.discover, slug, name, reserved)
+        if slug not in self.reads:
+            self.reads[slug] = [], asyncio.create_task(self.read_plans(slug))
+        reads, task = self.reads[slug]
+        read = Discovery(name, reserved)
+        reads.append(read)
+        await asyncio.shield(task)
+        scope = read.result
+        if isinstance(scope, HTTPException):
+            raise scope
+        if scope is None:
+            raise RuntimeError("Missing request plan")
         if not any(agent.entry for agent in scope.agents):
             return scope
         async with self.bridge().connect() as client:
@@ -1130,7 +1259,7 @@ class LifecycleRoutes:
     @staticmethod
     @contextmanager
     def state_lock(workspace: Workspace, folder: Path) -> Iterator[None]:
-        lock = workspace.checked(folder.relative_to(workspace.root) / ".state.lock")
+        lock = workspace.checked(workspace.runtime(folder, True).relative_to(workspace.root) / ".state.lock")
         fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             info = os.fstat(fd)
@@ -1151,7 +1280,7 @@ class LifecycleRoutes:
             raise HTTPException(409, self.changed)
         task = self.planning(ws, ticket.id)
         with self.state_lock(ws, task):
-            if TicketDonePlan.target_identity(task) != scope.identity[3] or any(
+            if TicketDonePlan.target_identity(task, ws) != scope.identity[3] or any(
                 agent.session is not None and not self.local_exact(agent, running=False) for agent in scope.agents
             ):
                 raise HTTPException(409, self.changed)
@@ -1165,12 +1294,12 @@ class LifecycleRoutes:
     def backlog(self, slug: str, name: str) -> None:
         workspace = self.tickets.workspace(slug)
         task = self.planning(workspace, name)
-        identity = TicketDonePlan.target_identity(task)
+        identity = TicketDonePlan.target_identity(task, workspace)
         with self.state_lock(workspace, task):
             if (slug, name) in self.active:
                 raise HTTPException(409, LifecycleSessions.busy)
             if (self.tickets.workspace(slug).root != workspace.root or self.planning(workspace, name) != task
-                    or TicketDonePlan.target_identity(task) != identity):
+                    or TicketDonePlan.target_identity(task, workspace) != identity):
                 raise HTTPException(409, self.changed)
             plan, _ = workspace.task_description(task)
             if ((plan and plan.status == "done") or os.path.lexists(task / "result.json")
@@ -1187,14 +1316,82 @@ class LifecycleRoutes:
             change = DoneTicket.model_validate(body)
             async with asyncio.timeout(self.execution_seconds):
                 plan = await self.plan(slug, change.id)
+                if slug not in self.trees:
+                    self.trees[slug] = asyncio.create_task(self.read_tree(slug))
+                tree = await asyncio.shield(self.trees[slug])
+                children = await asyncio.to_thread(self.open_children, tree, change.id)
             labels = [agent.label() for agent in plan.agents if agent.running]
         except ValidationError:
             raise HTTPException(422, "Supply only the full task ID.") from None
         except (HTTPException, OSError, ValueError, KeyError, httpx.HTTPError) as error:
             raise self.safe_error(error) from None
-        return JSONResponse({"id": change.id, "title": plan.title, "targets": labels,
+        return JSONResponse({"id": change.id, "title": plan.title, "targets": labels, "children": children,
                              "confirmation": self.token(plan, int(time.monotonic()) + self.validity_seconds)},
                             headers={"Cache-Control": "no-store"})
+
+    def open_children(self, tree: RequestTree, name: str) -> list[dict[str, str]]:
+        ws = tree.project
+        folder = self.planning(ws, name)
+        descendants = tree.descendants(folder, open_only=True)[1:]
+        return [{"id": ws.task_name(child), "title": ws.description(child) or child.name}
+                for child in reversed(descendants)]
+
+    async def stop_all(self, request: Request) -> dict[str, int]:
+        self.access(request)
+        slug = self.tickets.project_slug(request)
+        try:
+            change = DoneTicket.model_validate(await self.tickets.fields(request))
+        except ValidationError:
+            raise HTTPException(422, "Supply the full request ID.") from None
+        ws = self.tickets.workspace(slug)
+        parent = self.planning(ws, change.id)
+        lookup = self.lookup()
+        routes = self.session_routes()
+        key = str(ws.root), change.id
+        if not routes or key in routes.stopping_trees:
+            raise HTTPException(409, LifecycleSessions.busy)
+        routes.stopping_trees.add(key)
+        reserved: set[tuple[str, str]] = set()
+        try:
+            tree = await asyncio.to_thread(RequestTree, ws)
+            folders = tree.descendants(parent)
+            keys = {(str(ws.root), ws.task_name(folder)) for folder in folders}
+            async with asyncio.timeout(45):
+                while keys.intersection(routes.mutating):
+                    await asyncio.sleep(.1)
+            reserved = keys
+            routes.mutating.update(reserved)
+            evidence = LifecycleSessions(self, lookup)
+            stopped = failed = 0
+            for folder in folders:
+                self.access(request)
+                try:
+                    ticket = self.sessions.Ticket.resolve(self.server, slug, ws.task_name(folder))
+                    if ticket.key not in reserved or parent not in [folder, *ws.requester_chain(folder)]:
+                        raise HTTPException(409, self.changed)
+                    binding = self.sessions.Bindings.read(ticket)
+                    if not binding:
+                        if self.sessions.LaunchAttempt.blocks(ticket, None):
+                            failed += 1
+                        continue
+                    session = self.server.manager._sessions.get(binding.current.session_id)
+                    if not session or not session.running:
+                        continue
+                    agent = await asyncio.to_thread(evidence.coordinator, ticket)
+                    if not agent or agent.session is not session or not self.local_exact(agent, running=True):
+                        raise HTTPException(409, self.changed)
+                    if not await self.server.manager.stop_session(agent.sid) or not self.local_exact(agent, running=False):
+                        raise HTTPException(409, self.partial)
+                    stopped += 1
+                except (HTTPException, OSError, ValueError, KeyError, RuntimeError):
+                    failed += 1
+            return {"stopped": stopped, "failed": failed}
+        except (OSError, ValueError, TimeoutError) as error:
+            raise self.safe_error(error) from None
+        finally:
+            routes.mutating.difference_update(reserved)
+            routes.stopping_trees.discard(key)
+            self.tickets.invalidate(slug)
 
     async def done(self, request: Request) -> dict[str, bool]:
         self.access(request)
@@ -1273,11 +1470,14 @@ class LifecycleRoutes:
 
 def install(app: FastAPI, server: "TermdeckServer") -> None:
     routes = TicketRoutes(server)
+    app.state.agentoon_tickets = routes
     app.add_api_route("/api/at/tickets", routes.get, methods=["GET"])
     app.add_api_route("/api/at/tickets", routes.post, methods=["POST"])
     app.add_api_route("/api/at/tickets", routes.patch, methods=["PATCH"])
+    app.add_api_route("/api/at/tickets/sessions", routes.sessions, methods=["GET"])
     app.add_api_route("/api/at/preferences", routes.preferences, methods=["PATCH"])
     lifecycle = LifecycleRoutes(routes, app)
     routes.lifecycle = lifecycle
     app.add_api_route("/api/at/tickets/done-preview", lifecycle.preview, methods=["POST"])
     app.add_api_route("/api/at/tickets/done", lifecycle.done, methods=["POST"])
+    app.add_api_route("/api/at/tickets/stop-all", lifecycle.stop_all, methods=["POST"])

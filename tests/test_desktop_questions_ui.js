@@ -300,6 +300,8 @@ class BrowserFixture {
 
   async keyboardAndProgress(browser, light = false) {
     const page = await this.setup(browser, {width: 1000, usageFirst: false, light});
+    // The shared dialog look lives in at_core.css, which the real page loads.
+    await page.addStyleTag({path: resolve(staticRoot, "at_core.css")});
     await page.getByRole("button", {name: "Questions, 2 outstanding"}).click();
     const dialog = page.getByRole("dialog", {name: "Questions"});
     const answer = dialog.getByRole("textbox");
@@ -315,10 +317,11 @@ class BrowserFixture {
       probe.remove();
       return result;
     });
-    assert.equal(styles[0], "uppercase");
-    assert.equal(styles[1], styles[4]);
+    // One dialog look with TermDeck's own dialogs: plain title, accent primary button, 8px corners.
+    assert.equal(styles[0], "none");
+    assert.notEqual(styles[1], styles[4]);
     assert.equal(styles[2], styles[4]);
-    assert.equal(styles[3], "12px");
+    assert.equal(styles[3], "8px");
     const output = "/Volumes/T1/data/trash/agentoon-integration2/ui-polishes/questions-popup-native-";
     await page.screenshot({path: output + (light ? "light" : "dark") + ".png"});
     await answer.fill("Proposal");
@@ -373,10 +376,15 @@ class BrowserFixture {
     const dialog = page.getByRole("dialog", {name: "Questions"});
     assert.equal(await dialog.isVisible(), true);
     assert.ok((await dialog.boundingBox()).width <= 375);
-    assert.match(await dialog.textContent(), /#1 · Ticket root\/child · root\/child · Blocking/);
+    assert.match(await dialog.textContent(), /#1 · Ticket root\/child · Blocking · Go to request/);
     await dialog.getByRole("button", {name: "Next"}).click();
-    assert.match(await dialog.textContent(), /#2 · Ticket other · other · Nonblocking/);
+    assert.match(await dialog.textContent(), /#2 · Ticket other · Nonblocking · Go to request/);
     await dialog.getByRole("button", {name: "Previous"}).click();
+    // ⌥Q cycles questions once the dialog (and its Next button) exists.
+    await page.evaluate(() => AT.questions.openNext());
+    assert.match(await dialog.textContent(), /#2 · Ticket other/);
+    await page.evaluate(() => AT.questions.openNext());
+    assert.match(await dialog.textContent(), /#1 · Ticket root\/child/);
     const answer = dialog.getByRole("textbox", {name: "Free-text answer"});
     const send = dialog.getByRole("button", {name: "Answer"});
     assert.equal(await send.isDisabled(), true);

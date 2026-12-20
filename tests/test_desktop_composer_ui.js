@@ -37,7 +37,15 @@ const screenshots = "/Volumes/T1/data/trash/agentoon-integration2/ui-polishes";
         return {top: rect.top, font: style.fontFamily, size: style.fontSize, color: style.color};
       });
     });
-    assert.ok(Math.max(...footer.map(row => row.top)) - Math.min(...footer.map(row => row.top)) <= 2);
+    // Launch settings have their own row above the prompt-history button and the key hint, inside the composer.
+    assert.ok(footer[1].top < footer[0].top - 2 && Math.abs(footer[0].top - footer[2].top) <= 2);
+    assert.ok(await page.evaluate(() => {
+      const wrap = document.getElementById("history-prompt-wrap").getBoundingClientRect();
+      return [...document.querySelectorAll(".at-launch-picker select")].every(select => {
+        const box = select.getBoundingClientRect();
+        return box.left >= wrap.left - 1 && box.right <= wrap.right + 1;
+      });
+    }), "every launch setting is inside the composer");
     assert.deepEqual(footer[1].font, footer[2].font);
     assert.equal(footer[1].size, footer[2].size);
     assert.equal(footer[1].color, footer[2].color);
@@ -113,6 +121,29 @@ const screenshots = "/Volumes/T1/data/trash/agentoon-integration2/ui-polishes";
       app.renderHistoryModel(app.session("sleep-model-id"));
     });
     assert.equal(await page.locator("#history-model").evaluate(node => node.classList.contains("selectable")), false);
+
+    // One-step create (Q1): the form's controls are the footer's, and the new request starts with the typed description.
+    await page.evaluate(() => {
+      taskItems.set("alpha:one-step", {title: "One step", summary: "Typed description"});
+      AT.select("one-step");
+    });
+    await page.waitForFunction(() => AT.sessions.snapshot?.id === "one-step");
+    const oneStep = await page.evaluate(async () => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const picker = AT.sessions.launchControls(host);
+      const labels = [...host.querySelectorAll("select")].map(select => select.getAttribute("aria-label"));
+      const choice = picker.choice();
+      host.remove();
+      const before = requests.length;
+      const started = await AT.sessions.startCreated("one-step", choice, "Typed description");
+      return {labels, choice, started, play: requests.slice(before).find(row => row.options?.body.action === "play")?.options.body};
+    });
+    assert.deepEqual(oneStep.labels, ["Provider", "Model", "Reasoning effort", "Permission"]);
+    assert.equal(oneStep.started, true);
+    assert.equal(oneStep.play.first_message, "Typed description");
+    assert.deepEqual([oneStep.play.model, oneStep.play.effort, oneStep.play.permission],
+      [oneStep.choice.model, oneStep.choice.effort, oneStep.choice.permission]);
     assert.deepEqual(failures, []);
     console.log("Desktop composer fixture passed");
   } finally {

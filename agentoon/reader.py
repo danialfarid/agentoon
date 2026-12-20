@@ -2,28 +2,32 @@ import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from agentoon.symbols import SymbolKind, SymbolSearch
 from agentoon.work_tools import WorkTools
 from agentoon.workspace import Workspace
 
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+    from agentoon.tool_guide import ToolGuide
 
-class Reader:
+
+class SourceFiles:
     max_search_bytes = 16 * 1024 * 1024
     max_line_bytes = 4 * 1024 * 1024
     max_excerpt_chars = 6000
     max_line_chars = 500
 
-    def __init__(self, project: Workspace, task: str) -> None:
-        folder = project.task(task)
-        kind, packages, _ = project.task_settings(folder, project.task_scope(folder))
-        if kind != "reader":
-            raise ValueError("Expected a reader task")
+    def __init__(self, project: Workspace, package: Path, *, scoped: bool) -> None:
         self.project = project
-        self.scoped = project.is_request(folder)
-        self.package = project.source_root(packages[0])
-        self.work = WorkTools(project, folder)
+        self.package = package
+        self.scoped = scoped
+        self.follow_dependencies = False
 
     def source(self, name: str) -> Path:
+        if self.follow_dependencies and name.startswith("project:"):
+            return SourceFiles(self.project, self.project.root, scoped=False).source(name.removeprefix("project:"))
         path = Path(name)
         if not self.package.is_relative_to(self.project.root):
             if path.is_absolute() or any(part.startswith(".") or part == "tasks" for part in path.parts):
@@ -31,20 +35,21 @@ class Reader:
             candidate = self.package / path
             if candidate.resolve() != candidate or not candidate.is_file():
                 raise ValueError("Expected a regular sibling source file")
-            return candidate
-        relative = self.package.relative_to(self.project.root) / path
-        if path.is_absolute() or any(part.startswith(".") for part in relative.parts):
-            raise ValueError("Use a visible package-relative path")
-        candidate = self.project.checked(relative)
-        if self.scoped and any(self.project.domain_marker(parent) for parent in candidate.parents
+        else:
+            relative = self.package.relative_to(self.project.root) / path
+            if path.is_absolute() or any(part.startswith(".") for part in relative.parts):
+                raise ValueError("Use a visible package-relative path")
+            candidate = self.project.checked(relative)
+            if self.project.task_base(candidate) or not candidate.is_file():
+                raise ValueError("Expected a regular source file outside task storage")
+        if self.scoped and not self.follow_dependencies and any(self.project.domain_marker(parent) for parent in candidate.parents
                                if parent != self.package and parent.is_relative_to(self.package)):
             raise ValueError("Ask the nested domain to investigate its code")
-        if self.project.task_base(candidate) or not candidate.is_file():
-            raise ValueError("Expected a regular source file outside task storage")
         return candidate
 
     def files(self, pattern: str) -> Iterator[Path]:
-        excluded = {"tasks", "node_modules", "__pycache__", "vendor", "dist", "build", *self.project.config.exclude_dirs}
+        excluded = {"tasks", "_scratch", "node_modules", "__pycache__", "vendor", "dist", "build", *self.project.config.exclude_dirs}
+        pattern = pattern.removeprefix("**/") or "*"
         for directory, folders, files in os.walk(self.package, onerror=self.walk_error):
             folders[:] = sorted(name for name in folders if not name.startswith(".") and name not in excluded
                                 and not (self.scoped and self.project.domain_marker(Path(directory, name))))
@@ -59,7 +64,29 @@ class Reader:
     def walk_error(error: OSError) -> None:
         raise error
 
-    def find_code(self, match: str = "", pattern: str = "*", offset: int = 0) -> str:
+
+class Reader(SourceFiles):
+    def __init__(self, project: Workspace, task: str) -> None:
+        folder = project.task(task)
+        kind, packages, _ = project.task_settings(folder, project.task_scope(folder))
+        if kind not in {"reader", "code"}:
+            raise ValueError("Expected a reader or coder request")
+        package = project.source_root(packages[0]) if packages else project.root
+        super().__init__(project, package, scoped=project.is_request(folder))
+        self.follow_dependencies = kind == "reader" and package.is_relative_to(project.root)
+        self.work = WorkTools(project, folder)
+
+    def read_code(self, symbols: list[str] | None = None, path: str = "", offset: int = 0) -> str:
+        return SymbolSearch(self).run(symbols or [], offset, path=path)
+
+    def find_code(self, match: str = "", pattern: str = "*", offset: int = 0,
+                  symbols: list[str] | None = None, include: list[SymbolKind] | None = None) -> str:
+        if symbols is not None:
+            if match or not symbols or include == []:
+                raise ValueError("Use either a literal match or a nonempty symbols query")
+            return SymbolSearch(self).run(symbols, offset, pattern=pattern, include=include or ["definitions", "calls"])
+        if include is not None:
+            raise ValueError("Use include with symbols")
         if not pattern or not Path(pattern).parts or offset < 0 or len(match) > self.max_line_chars or "\n" in match or "\r" in match:
             raise ValueError("Use a file glob, a single literal and a nonnegative result offset")
         results: list[str] = []
@@ -136,15 +163,17 @@ class Reader:
         except OSError as error:
             raise ToolError("Could not read the named file in this package") from error
 
+    def register_search(self, server: "MCPServer | ToolGuide") -> None:
+        paths = " Prefix a project-relative dependency path with project: to read across domains." if self.follow_dependencies else ""
+        server.tool(structured_output=False, description="Read Python symbols or outline a domain-relative .py file. Page by returned offset." + paths)(self.read_code)
+        server.tool(name="read_excerpt", structured_output=False, description="Read 1–60 lines of a domain-relative UTF-8 file, including logs and CSVs, by line or literal match." + paths)(self.excerpt_tool)
+        server.tool(structured_output=False, description="No arguments lists files in this domain. Globs and returned paths are relative to the domain folder. Search a literal or batch Python symbols for definitions, calls or imports. Page by offset.")(self.find_code)
+
     def serve(self, interactive: bool, completion: str | None = None) -> None:
         from mcp.server.mcpserver import MCPServer
 
         server = MCPServer(name="agentoon-reader")
-        server.tool(name="read_excerpt", structured_output=False, description="Read a UTF-8 file by line or literal match. Long lines are clipped.")(
-            self.excerpt_tool)
-        server.tool(name="find_code", structured_output=False, description="List package files by glob or find the first literal match per file. "
-                    "Returns paths and one-based lines. Use offset to page, read_excerpt for all hits in a file.")(
-            self.find_code)
+        self.register_search(server)
         self.work.register(server, interactive, completion)
         server.run(transport="stdio")
 

@@ -121,18 +121,22 @@ class PlannerTasks:
                  agents: list[dict[str, Any]]) -> None:
         name = row["name"]
         folder = self.project.task(name)
-        ticket = self.project.ticket_file(folder)
-        source = folder / GOAL if (folder / GOAL).is_file() else ticket if ticket.is_file() else folder / DESCRIPTION
-        goal = source.stat()
-        legacy_goal = self.project.read(folder / GOAL) if (folder / GOAL).is_file() else ""
+        if record := self.project.record(folder):
+            created, updated, legacy_goal = record.created, record.modified, record.goal
+        else:
+            ticket = self.project.ticket_file(folder)
+            source = folder / GOAL if (folder / GOAL).is_file() else ticket if ticket.is_file() else folder / DESCRIPTION
+            goal = source.stat()
+            legacy_goal = self.project.read(folder / GOAL) if (folder / GOAL).is_file() else ""
+            canonical = ticket if ticket.is_file() else folder / DESCRIPTION
+            updated = max(path.stat().st_mtime for path in (folder / GOAL, canonical,
+                          folder / Progress.filename, self.project.memory_path(folder, KNOWLEDGE), folder / "result.json")
+                          if path.is_file() and not path.is_symlink())
+            created = getattr(goal, "st_birthtime", goal.st_mtime)
         plan, body = self.project.task_description(folder)
         summary, notes = plan.sections(body, legacy_goal) if plan else (legacy_goal, "")
-        canonical = ticket if ticket.is_file() else folder / DESCRIPTION
-        updated = max(path.stat().st_mtime for path in (folder / GOAL, canonical,
-                      folder / Progress.filename, self.project.memory_path(folder, KNOWLEDGE), folder / "result.json")
-                      if path.is_file() and not path.is_symlink())
         extra = {key: value for key, value in row.items() if key not in {"subtasks", "working_agents"}}
-        extra["updates"] = Activity(folder).updates()
+        extra["updates"] = Activity(self.project.runtime(folder)).updates()
         extra["active_seconds"] = None
         extra["is_live"] = False
         extra["working_agents"] = [a for a in agents if a["name"] == name or a["name"].startswith(name + "/")]
@@ -158,7 +162,7 @@ class PlannerTasks:
             size=plan.size if plan else None,
             tags=",".join(filter(None, [row["kind"], row["owner"] if row["owner"] != "." else ""])),
             depends_on=",".join(row.get("dependencies", [])), extra=extra,
-            created_est=self.timestamp(getattr(goal, "st_birthtime", goal.st_mtime)),
+            created_est=self.timestamp(created),
             last_updated_est=self.timestamp(updated)))
         for child in row["subtasks"]:
             self.add_tree(cards, child, name, agents)
@@ -174,9 +178,9 @@ class PlannerTasks:
         if not keys or (len(keys - {"blocked_reason"}) > 1 and keys - self.fields.keys()):
             raise ValueError("Update estimates, title or status separately")
         folder = self.project.task(change.id)
-        if not (folder / GOAL).is_file() and not (folder / DESCRIPTION).is_file() and not self.project.ticket_file(folder).is_file():
+        if not self.project.record(folder) and not (folder / GOAL).is_file() and not (folder / DESCRIPTION).is_file() and not self.project.ticket_file(folder).is_file():
             raise ValueError("Unknown task")
-        with self.project.checked(folder.relative_to(self.project.root) / ".state.lock").open("a") as lock:
+        with self.project.checked(self.project.runtime(folder, True).relative_to(self.project.root) / ".state.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if "title" in keys:
                 self.rename(folder, change.title)
@@ -185,7 +189,7 @@ class PlannerTasks:
             if "status" in keys:
                 if (not change.status or (plan and plan.status == "done") or (folder / "result.json").exists()
                         or self.project.task_ownership(folder)[0] != "task" or (folder / ".run.json").exists()
-                        or ProjectMap.locked(folder) or (folder / Question.filename).exists()):
+                        or ProjectMap.locked(folder) or (self.project.runtime(folder) / Question.filename).exists()):
                     raise ValueError("Only idle, open coordinator plans can change status here")
                 target = "active" if change.status == "in_progress" else change.status
                 reason = change.blocked_reason.strip() if target == "blocked" and change.blocked_reason else None
@@ -208,9 +212,9 @@ class PlannerTasks:
         folder = self.project.task(change.id)
         if (self.project.task_ownership(folder)[0] != "task" or (folder / ".run.json").exists()
                 or (folder / "result.json").exists()
-                or not ((folder / GOAL).is_file() or (folder / DESCRIPTION).is_file() or self.project.ticket_file(folder).is_file())):
+                or not (self.project.record(folder) or (folder / GOAL).is_file() or (folder / DESCRIPTION).is_file() or self.project.ticket_file(folder).is_file())):
             raise ValueError("Only open coordinator tasks have editable descriptions")
-        with self.project.checked(folder.relative_to(self.project.root) / ".state.lock").open("a") as lock:
+        with self.project.checked(self.project.runtime(folder, True).relative_to(self.project.root) / ".state.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             plan, body = self.project.task_description(folder)
             if plan and plan.status == "done":

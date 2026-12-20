@@ -111,9 +111,57 @@
       this.mountSidebar();
       this.#address.remember(history.state);
       window.addEventListener("at:drill", (event) => this.#drill(event.detail?.id));
+      window.addEventListener("at:select", () => this.rememberRecent(this.selected));
       this.#emit("ready");
       void this.refresh();
       window.setInterval(() => void this.refresh(), AgentoonDesktop.pollInterval);
+    }
+
+    static recentLimit = 30;
+    #pendingDone = new Map();
+
+    #recentKey() { return `agentoon.recent.${encodeURIComponent(this.project)}`; }
+
+    // Most recently opened requests of this project, newest first: the default selection and ⌘E.
+    recent() {
+      if (!this.project) return [];
+      try {
+        const saved = JSON.parse(localStorage.getItem(this.#recentKey()) || "[]");
+        return Array.isArray(saved) ? saved.filter(id => typeof id === "string") : [];
+      } catch { return []; }
+    }
+
+    rememberRecent(id) {
+      if (!id || !this.project || !this.item(id)) return;
+      const ids = [id, ...this.recent().filter(other => other !== id)].slice(0, AgentoonDesktop.recentLimit);
+      try { localStorage.setItem(this.#recentKey(), JSON.stringify(ids)); } catch { /* storage disabled */ }
+    }
+
+    // Rows marked done stay done on screen while their writes run; settleDone hands back to the server.
+    markPendingDone(ids, note = "") {
+      for (const id of ids) this.#pendingDone.set(id, note.trim());
+      this.items = this.#withPendingDone(this.items);
+      this.#emit("data");
+    }
+
+    settleDone(ids) {
+      for (const id of ids) this.#pendingDone.delete(id);
+      this.#poll?.controller.abort();
+      this.#poll = null;
+      this.#ticketSnapshot = "";
+      void this.refresh();
+    }
+
+    #withPendingDone(items) {
+      if (!this.#pendingDone.size) return items;
+      return items.map(item => this.#pendingDone.has(item.id) && item.status !== "done" ? {
+        ...item, status: "done", extra: {...item.extra, status: "done", is_live: false,
+          completion_note: this.#pendingDone.get(item.id)},
+      } : item);
+    }
+
+    get ticketsError() {
+      return this.#ticketSnapshot === null ? this.#errors.get("GET tickets") || "" : "";
     }
 
     mountSidebar() {
@@ -127,6 +175,10 @@
 
     item(id = this.selected) {
       return this.items.find((item) => item.id === id);
+    }
+
+    get loadingRequests() {
+      return !!this.project && this.#ticketSnapshot === null && !this.#errors.has("GET tickets");
     }
 
     select(id) {
@@ -224,6 +276,18 @@
       return this.#request(path, method, body, this.#generation);
     }
 
+    applyDone(ids, note) {
+      this.#poll?.controller.abort();
+      this.#poll = null;
+      this.#ticketSnapshot = "";
+      const done = new Set(ids);
+      this.items = this.items.map(item => done.has(item.id) ? {
+        ...item, status: "done", extra: {...item.extra, status: "done", is_live: false, completion_note: note.trim()},
+      } : item);
+      this.#emit("data");
+      void this.refresh();
+    }
+
     refresh() {
       this.#syncProject();
       if (!this.project) return Promise.resolve();
@@ -248,6 +312,7 @@
       this.items = [];
       this.domains = [];
       this.preferences = {};
+      this.#pendingDone.clear();
       this.#errors.clear();
       this.#renderError();
       const previous = this.selected;
@@ -265,7 +330,7 @@
     async #loadTickets(generation, signal) {
       try {
         const payload = await this.#request("tickets", "GET", undefined, generation, signal);
-        if (!this.#current(generation) || !this.#address.matches(this.#address.url)) return;
+        if (signal.aborted || !this.#current(generation) || !this.#address.matches(this.#address.url)) return;
         if (!this.#validTickets(payload)) {
           throw new Error("Invalid ticket data. Check that the desktop tickets plugin matches this version.");
         }
@@ -275,10 +340,17 @@
         if (changed) {
           this.#ticketSnapshot = snapshot;
           ({items: this.items, domains: this.domains, preferences: this.preferences} = payload);
+          this.items = this.#withPendingDone(this.items);
         }
         this.#reconcileAddress({fresh: true, changed});
       } catch (error) {
-        if (!signal.aborted && this.#current(generation)) this.#showError("GET tickets", error.message);
+        if (!signal.aborted && this.#current(generation)) {
+          this.#showError("GET tickets", error.message);
+          if (this.#ticketSnapshot === null) {
+            this.#emit("data");
+            this.sessions?.refreshSelection();
+          }
+        }
       }
     }
 
@@ -301,6 +373,8 @@
     }
 
     #defaultTask() {
+      const recent = this.recent().find(id => this.item(id));
+      if (recent) return recent;
       const roots = this.items.filter(item => !item.parent_id);
       return (roots.find(item => item.status === "in_progress") || roots[0])?.id ?? null;
     }
@@ -320,7 +394,9 @@
 
     async #request(path, method, body, generation, signal = undefined) {
       const key = `${method} ${path}`;
-      const timeout = AbortSignal.timeout(path.startsWith("settings/choose") ? 180000 : AgentoonDesktop.requestTimeout);
+      const doneAction = path === "tickets/done" || path === "tickets/done-preview";
+      const timeout = AbortSignal.timeout(path.startsWith("settings/choose") || path === "tickets/stop-all"
+        ? 180000 : doneAction ? 45000 : AgentoonDesktop.requestTimeout);
       try {
         if (!this.project) throw new Error("Choose a registered Agentoon project.");
         const url = new URL(`/api/at/${path}`, location.origin);
@@ -353,8 +429,10 @@
         const message = timeout.aborted ? `${key} timed out. Check the desktop server and retry.` :
           error instanceof TypeError && !signal?.aborted ? `${key}: ${error.message}. Check the desktop server and retry.` :
           error.message;
-        if (!signal?.aborted && this.#current(generation)) this.#showError(key, message);
-        throw message === error.message ? error : new Error(message, {cause: error});
+        if (!signal?.aborted && !doneAction && this.#current(generation)) this.#showError(key, message);
+        const failure = message === error.message ? error : new Error(message, {cause: error});
+        if (path === "tickets/done" && (timeout.aborted || error instanceof TypeError)) failure.unconfirmed = true;
+        throw failure;
       }
     }
 
@@ -365,8 +443,9 @@
     }
 
     #renderError() {
-      this.#error.textContent = [...this.#errors.values()].join(" · ");
-      this.#error.hidden = !this.#errors.size;
+      const shown = [...this.#errors].filter(([key]) => key !== "GET tickets" || this.#ticketSnapshot !== null);
+      this.#error.textContent = shown.map(([, message]) => message).join(" · ");
+      this.#error.hidden = !shown.length;
     }
 
     #emit(name) {
@@ -380,6 +459,7 @@
   native.init = async function (...args) {
     const result = await init.apply(this, args);
     window.AT = new AgentoonDesktop(this);
+    window.AT.relabelPage();
     window.AT.start();
     return result;
   };
@@ -413,18 +493,189 @@
 
   const runAction = native.runAction;
   const keybindingDefinitions = native.keybindingDefinitions;
-  const blockedActions = new Set(["new-terminal", "fork-terminal", "new-group", "restore-last-closed-terminal"]);
+  // TermDeck's project/worktree keys open nothing on the Agentoon page, so they leave the shortcut list too.
+  const blockedActions = new Set(["new-group", "restore-last-closed-terminal", "create-terminal-group-from-active",
+    "new-project", "new-worktree", "switch-project"]);
+  const requestActions = new Map([
+    ["new-terminal", "New request"], ["fork-terminal", "Fork request session"],
+    ["restart-terminal", "Restart request session with settings"], ["rename-terminal", "Rename request"],
+    ["copy-session-id", "Copy request session ID"], ["session-info", "Request info"],
+    ["mark-terminal-unread", "Mark request session unread"], ["move-active-to-top", "Move request to top of section"],
+    ["open-move-menu", "Open request move/status menu"], ["open-terminal-new-tab", "Open request in new tab"],
+    ["close-item", "Mark request done / close file"], ["prev-terminal", "Previous request"],
+    ["next-terminal", "Next request"], ["open-terminal-search", "Search requests"], ["recent-terminals", "Recent requests"],
+    ["view-terminals", "Requests view"],
+    // Agentoon's own actions; ⌥⇧N rather than ⌘⇧N, which Chrome keeps for a new incognito window.
+    ["at-new-child", "New child of the selected request"],
+    ["at-collapse", "Collapse the selected tree"], ["at-expand", "Expand the selected tree"],
+    ["at-collapse-all", "Collapse all trees"], ["at-expand-all", "Expand all trees"],
+    ["at-next-question", "Next pending question"], ["at-stop-all", "Stop all running in this tree"],
+    ["at-start-fresh", "Start fresh"], ["at-conversation", "Conversation view"],
+    ["at-focus-list", "Focus request list"], ["at-next-unread", "Next unread request"],
+  ]);
+  const agentoonBindings = [
+    ["at-new-child", "Alt+Shift+n"], ["at-collapse", "Meta+Alt+ArrowLeft"], ["at-expand", "Meta+Alt+ArrowRight"],
+    ["at-collapse-all", "Meta+Alt+Shift+ArrowLeft"], ["at-expand-all", "Meta+Alt+Shift+ArrowRight"],
+    ["at-next-question", "Alt+q"], ["at-stop-all", "Meta+Shift+."], ["at-start-fresh", "Meta+Alt+Shift+r"],
+    ["at-conversation", "Alt+c"], ["at-focus-list", "Alt+l"], ["at-next-unread", "Alt+Shift+u"],
+  ].map(([id, def]) => ({id, def, label: requestActions.get(id), section: "Requests"}));
+  // TermDeck's remaining terminal entries act on the raw terminal surface; name them for what they do here.
+  const surfaceLabels = new Map([
+    ["resync-terminal", "Resync terminal / transcript content"], ["undo-terminal-edit", "Undo terminal composer edit"],
+    ["select-terminal-all", "Select all terminal text"], ["focus-prompt", "Focus prompt"],
+  ]);
   native.keybindingDefinitions = function () {
-    return keybindingDefinitions.call(this).filter(({id}) => !blockedActions.has(id));
+    const definitions = keybindingDefinitions.call(this).filter(({id}) => !blockedActions.has(id))
+      .map(definition => requestActions.has(definition.id) ? {...definition, label: requestActions.get(definition.id), section: "Requests"}
+        : surfaceLabels.has(definition.id) ? {...definition, label: surfaceLabels.get(definition.id), section: "Terminal surface"}
+        : definition.section === "Terminal" ? {...definition, section: "Terminal surface"} : definition);
+    return this.vscodeMode ? definitions : [...definitions, ...agentoonBindings];
+  };
+  // Shift turns "." into ">" in event.key; read the physical key so ⌘⇧. matches its definition.
+  const eventToBinding = native.eventToBinding;
+  native.eventToBinding = function (event) {
+    const binding = eventToBinding.call(this, event);
+    return this.agentoonDesktop && event.code === "Period" && event.shiftKey ? binding.replace(/[^+]*$/, ".") : binding;
+  };
+  const tryAppShortcut = native.tryAppShortcut;
+  native.tryAppShortcut = function (event) {
+    const action = this.bindingMap()[this.eventToBinding(event)];
+    if (requestActions.has(action)) {
+      if (action === "close-item" && this.activeFileKey != null && !event.target?.closest?.("#at-sidebar, .at-sidebar-popup")) {
+        return tryAppShortcut.call(this, event);
+      }
+      if (action === "view-terminals") return tryAppShortcut.call(this, event);
+      return window.AT?.sidebar?.shortcut(event, action) || false;
+    }
+    return tryAppShortcut.call(this, event);
   };
   native.runAction = function (action, ...args) {
+    if (requestActions.has(action) && action !== "view-terminals") {
+      if (action === "close-item" && this.activeFileKey != null) return runAction.call(this, action, ...args);
+      return window.AT?.sidebar?.shortcut({target: document.activeElement, preventDefault() {}, stopPropagation() {}}, action);
+    }
     if (!blockedActions.has(action)) return runAction.call(this, action, ...args);
+  };
+
+  // Quick Open and ⌘E list requests instead of the terminals behind them.
+  const paintQuickOpenResults = native.paintQuickOpenResults;
+  native.paintQuickOpenResults = function (results) {
+    const desktop = window.AT;
+    if (desktop?.app !== this) return paintQuickOpenResults.call(this, results);
+    const query = String(this.$("quick-open-input")?.value || "").trim();
+    const recentOnly = this.quickOpenMode === "recent-terminals";
+    const rest = results.filter(result => !["Terminals", "Recently opened terminals"].includes(result.kind));
+    const requests = /^[>@]/.test(query) ? [] : desktop.quickOpenRequests(query, recentOnly);
+    // Requests first; with a ">" query TermDeck lists only commands, so they lead there.
+    paintQuickOpenResults.call(this, recentOnly ? requests : [...requests, ...rest]);
+    const empty = this.$("quick-open-results")?.querySelector(".file-inspector-empty");
+    if (empty) empty.textContent = recentOnly ? "No recent requests." : "No matching requests, files, symbols or commands.";
+  };
+  const openRecent = native.openRecentTerminalsQuickOpen;
+  native.openRecentTerminalsQuickOpen = function () {
+    if (window.AT?.app !== this) return openRecent.call(this);
+    const open = !this.$("quick-open-backdrop").classList.contains("hidden") && this.quickOpenMode === "recent-terminals";
+    if (!open) return openRecent.call(this);
+    if (!this.quickOpenResults.length) return;
+    this.quickOpenSelection = (this.quickOpenSelection + 1) % this.quickOpenResults.length;
+    this.updateQuickOpenSelection();
+  };
+  AgentoonDesktop.prototype.quickOpenRequests = function (query, recentOnly) {
+    const identity = window.ATRequestIdentity;
+    const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const results = [];
+    const seen = new Set();
+    const add = (item, kind) => {
+      if (!item || seen.has(item.id)) return;
+      const scope = identity?.describe(item).scope || "";
+      const text = [scope, item.title, item.id].join(" ").toLocaleLowerCase();
+      if (!terms.every(term => text.includes(term))) return;
+      seen.add(item.id);
+      results.push({kind, title: [scope.split(", ").map(path => path.split("/").at(-1)).join(", "), item.title]
+        .filter(Boolean).join(" · "), detail: scope || item.id, icon: item.status === "done" ? "pass" : "tasklist",
+        run: () => { this.select(item.id); this.sidebar?.focusSelection?.(); }});
+    };
+    for (const id of this.recent()) add(this.item(id), "Recent requests");
+    if (!recentOnly) {
+      for (const item of this.items) if (item.status !== "done") add(item, "Requests");
+      for (const item of this.items) add(item, "Done requests");
+    }
+    return results;
+  };
+
+  // A failed unread clear is retried on every redraw; back off instead of hammering the server.
+  const unreadBackoff = new Map();
+  const queueProjectResourceRequest = native.queueProjectResourceRequest;
+  native.queueProjectResourceRequest = function (stateKey, path, method, body = null, options = {}) {
+    if (!this.agentoonDesktop || path !== "/api/session-unread") {
+      return queueProjectResourceRequest.call(this, stateKey, path, method, body, options);
+    }
+    const key = JSON.stringify([stateKey, body?.session_ids, body?.unread]);
+    const previous = unreadBackoff.get(key);
+    if (previous && Date.now() < previous.until) return undefined;
+    return queueProjectResourceRequest.call(this, stateKey, path, method, body, {...options, silent: options.silent || !!previous,
+      onSaved: result => { unreadBackoff.delete(key); options.onSaved?.(result); },
+      onFailed: error => {
+        const delay = Math.min(60000, (previous?.delay || 500) * 2);
+        unreadBackoff.set(key, {until: Date.now() + delay, delay});
+        options.onFailed?.(error);
+      }});
+  };
+
+  // Words: TermDeck's labels name terminals where Agentoon shows requests.
+  const relabel = (id, label) => {
+    const node = document.getElementById(id);
+    if (!node) return;
+    node.title = label;
+    node.setAttribute("aria-label", label);
+  };
+  const applyMainLayout = native.applyMainLayout;
+  native.applyMainLayout = function (...args) {
+    const result = applyMainLayout.apply(this, args);
+    if (this.agentoonDesktop && this.activeFileKey == null) {
+      relabel("reveal-session-btn", "Show this request in the list");
+      relabel("attach-btn", this.historyOpen ? "Attach a file or image: inserts its path into the prompt"
+        : "Attach a file or image to the terminal");
+    }
+    return result;
+  };
+  const updateActiveTerminalAge = native.updateActiveTerminalAge;
+  native.updateActiveTerminalAge = function (...args) {
+    const result = updateActiveTerminalAge.apply(this, args);
+    const age = this.agentoonDesktop && document.getElementById("terminal-age");
+    if (age?.title) age.title = age.title.replace("Last terminal activity", "Last activity");
+    return result;
+  };
+  const revealInSidebar = native.revealAndFocusActiveTerminalInSidebar;
+  native.revealAndFocusActiveTerminalInSidebar = function (...args) {
+    const desktop = window.AT;
+    if (desktop?.app !== this) return revealInSidebar.apply(this, args);
+    desktop.returnToTask();
+    desktop.sidebar?.focusSelection?.(true);
+  };
+  const openRestartDialog = native.openRestartDialog;
+  native.openRestartDialog = function (...args) {
+    const result = openRestartDialog.apply(this, args);
+    if (this.agentoonDesktop) {
+      const title = document.querySelector("#restart-modal > .modal-title");
+      if (title) title.textContent = "Restart session with settings";
+      const help = document.getElementById("restart-modal-model-help");
+      if (help?.textContent === "Leave blank to restart on the model the command already names.") {
+        help.textContent = "Leave blank to keep the current model.";
+      }
+    }
+    return result;
+  };
+  AgentoonDesktop.prototype.relabelPage = function () {
+    relabel("view-terminals", "Requests");
+    relabel("keys-btn", "Keyboard shortcuts");
+    const quickOpen = document.getElementById("quick-open-input");
+    if (quickOpen) quickOpen.placeholder = "Open request, file, symbol, or command…";
   };
   for (const method of ["openModal", "createSessionFromModal", "createTerminalGroup",
                         "chooseSessionArchive", "importSessionArchive"]) {
     native[method] = function () {};
   }
   native.canForkSession = () => false;
-  native.checkForUpdates = async () => ({update_available: false});
   native.buildRemoteAccessRow = native.buildLanAccessRow = () => document.createDocumentFragment();
 })();

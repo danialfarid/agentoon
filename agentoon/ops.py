@@ -9,6 +9,7 @@ import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agentoon.instructions import Instructions
 from agentoon.ops_files import Files
@@ -16,6 +17,10 @@ from agentoon.ops_jobs import Jobs
 from agentoon.ops_resources import Resources
 from agentoon.work_tools import WorkTools
 from agentoon.workspace import Workspace
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+    from agentoon.tool_guide import ToolGuide
 
 Result = dict[str, object]
 Operation = Callable[..., Result]
@@ -143,8 +148,8 @@ class Operations:
 
             Reader(self.work.project, self.work.project.task_name(self.work.folder)).serve(interactive, completion)
             return
-        tools = self.tools()
         if operation:
+            tools = self.tools()
             if operation not in tools:
                 raise ValueError(f"Available operations: {', '.join(tools)}")
             arguments = {} if sys.stdin.isatty() else json.loads(sys.stdin.read().strip() or "{}")
@@ -163,8 +168,20 @@ class Operations:
         if self.work.kind in {"task", "domain"} and not (interactive and not completion and os.getenv("AGENTOON_DESKTOP_PORT")):
             roles = Instructions.read("specialists", root=self.work.project.root)
         server = MCPServer(name="agentoon-ops", instructions=roles)
-        if self.work.kind == "ops" or not interactive:
-            for name, (function, description) in tools.items():
-                server.tool(name=name, description=description)(function)
+        self.register_specialists(server, interactive)
         self.work.register(server, interactive, completion)
         server.run(transport="stdio")
+
+    def register_specialists(self, server: "MCPServer | ToolGuide", interactive: bool) -> None:
+        if self.work.kind in {"code", "ops"}:
+            from agentoon.reader import Reader
+            from agentoon.scripts import Scripts
+
+            reader = None
+            if self.work.kind == "code":
+                reader = Reader(self.work.project, self.work.project.task_name(self.work.folder))
+                reader.register_search(server)
+            Scripts(self, reader).register(server)
+        if self.work.kind == "ops" or not interactive:
+            for name, (function, description) in self.tools().items():
+                server.tool(name=name, description=description)(function)

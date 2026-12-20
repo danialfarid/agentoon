@@ -48,7 +48,7 @@ class Runner:
     def role_instructions(self, task: Path, context: Context, first: bool = True, final: bool = False) -> str:
         sections = partial(Instructions.read, root=self.project.root)
         interactive = self.project.backend == "termdeck"
-        blocks = [sections("operations" if context.kind == "ops" else context.kind)]
+        blocks = [sections("operations" if context.kind == "ops" else context.kind), sections("common")]
         if context.kind in {"task", "domain"}:
             blocks.append(sections("memory"))
         blocks.append(sections("completion" if interactive else "response"))
@@ -70,8 +70,6 @@ class Runner:
 
     def context_prefix(self, task: Path, context: Context, first: bool = True, final: bool = False) -> str:
         blocks = [context.project_instructions]
-        if context.kind == "code":
-            blocks.append(Instructions.design_skills())
         blocks.extend([context.role_guidance, context.project_knowledge, context.knowledge, context.memory])
         if context.kind in {"domain", "code"} and context.packages and context.packages[0].startswith("@"):
             blocks.append(f"Source root: {self.project.source_root(context.packages[0])}")
@@ -228,7 +226,7 @@ class Runner:
     def validate_plan(self, task: Path, context: Context, plan: Plan, *, final: bool = False,
                       delegate: bool = False, checkpoint: Path | None = None, trusted: bool = False) -> set[Path]:
         depth = len(task.relative_to(self.project.top_task(task)).parts)
-        if final or context.kind in {"code", "ops", "reader"} or depth >= self.project.config.max_depth:
+        if final or context.kind not in {"task", "domain"} or depth >= self.project.config.max_depth:
             raise ValueError(f"Unexpected subtask plan in {task}")
         if len(plan.children) > self.project.config.max_children:
             raise ValueError("Plan exceeds max_children")
@@ -254,12 +252,12 @@ class Runner:
                 if owner in delegated or (context.kind == "domain" and owner == self.project.package(context.packages[0])):
                     raise ValueError("Combine related questions for a domain in one request")
                 delegated.add(owner)
-            elif step.kind == "ops":
+            elif step.kind in {"ops", "ux", "browser"}:
                 if step.packages:
-                    raise ValueError("Ops workers take a goal without package ownership")
+                    raise ValueError("Project-wide specialists take a goal without package ownership")
                 packages = step.packages = []
             elif context.kind == "domain" or len(plan.children) == 1:
-                raise ValueError("A single delegation must be a domain, reader, ops or code request")
+                raise ValueError("A single delegation must be a domain or specialist request")
             for package in packages:
                 self.project.package(package)
             if step.kind == "task" and step.packages is None:

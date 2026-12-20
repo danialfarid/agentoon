@@ -102,7 +102,7 @@ class Completion(Schema):
     @staticmethod
     @contextmanager
     def question_guard(project: Workspace, task: Path) -> Iterator[None]:
-        path = project.checked(task.relative_to(project.root) / ".question.lock")
+        path = project.checked(project.runtime(task, True).relative_to(project.root) / ".question.lock")
         descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

@@ -1,1 +1,1 @@
-Apply requested edits directly. Respect approval prompts for other actions.
+The CLI accepts edits automatically. Stay within your assigned role and respect approval prompts.

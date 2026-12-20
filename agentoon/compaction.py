@@ -41,7 +41,7 @@ class Compaction:
             return False
         settings = self.project.config.memory
         base = settings.scopes.get(folder.relative_to(self.project.root).as_posix(), settings.compact_after_chars)
-        if self.project.memory_path(folder, MEMORY).stat().st_size < base:
+        if not self.project.record(folder) and self.project.memory_path(folder, MEMORY).stat().st_size < base:
             return False
         snapshot = self.project.memory_log(folder).snapshot()
         if snapshot.operation == "compact" and snapshot.consumed_offset == snapshot.offset:

@@ -15,6 +15,7 @@ ModelName = Annotated[
 ]
 EffortName = Annotated[str, StringConstraints(pattern=r"^[a-z]+$", strip_whitespace=False)]
 CONFIG = "agentoon.toml"
+SETTINGS = ".oo/settings.toml"
 DESCRIPTION_LIMIT = 120
 
 
@@ -33,15 +34,27 @@ class Choice(Schema):
         return self.model, self.effort
 
 
-Kind = Literal["task", "domain", "code", "ops", "reader"]
+Kind = Literal["task", "domain", "code", "ops", "reader", "ux", "browser"]
+ROOT_SPECIALISTS = {"ops": "DevOps", "ux": "UX", "browser": "Browser"}
+RequestPermission = Literal["read-only", "workspace-write", "full-access"]
 
 
 class Scope(Choice):
+    permission: RequestPermission | None = None
     description: Annotated[str, StringConstraints(
         strip_whitespace=False, max_length=DESCRIPTION_LIMIT, pattern=r"^[^\r\n]*\S[^\r\n]*$"
     )] | None = None
     kind: Kind | None = None
     packages: list[Text] | None = None
+
+
+class DomainSettings(Scope):
+    expert: ModelName | None = None
+    reader: ModelName | None = None
+    coder: ModelName | None = None
+    ops: ModelName | None = None
+    ux: ModelName | None = None
+    browser: ModelName | None = None
 
 
 class LegacyCandidate(Schema):
@@ -60,6 +73,21 @@ class Assignment(Schema):
     model: LegacyLevel | ModelName
     effort: LegacyLevel | EffortName
     route: Route | None = None
+
+
+class DreamSettings(Choice):
+    max_input_chars: int | None = Field(default=None, gt=0)
+
+    @property
+    def input_limit(self) -> int:
+        if self.max_input_chars is not None:
+            return self.max_input_chars
+        model = str(self.model)
+        if model.startswith("codex:") and model.endswith("-astra"):
+            return 450000
+        if model.startswith(("claude:fable", "claude:claude-fable")):
+            return 750000
+        return 160000
 
 
 class Digestion(Choice):
@@ -97,6 +125,7 @@ class MemorySettings(Schema):
     growth_chars: int = Field(default=10000, ge=0)
     frequent_hours: float = Field(default=24, gt=0)
     maximum_chars: int = Field(default=80000, gt=0)
+    prompt_alert_chars: int = Field(default=100000, gt=0)  # About 25K tokens.
     scopes: dict[Text, int] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -110,8 +139,11 @@ class Config(Schema):
     memory: MemorySettings = Field(default_factory=MemorySettings)
     prompt: Prompt = Field(default_factory=Prompt)
     native_memory: bool = False
+    defaults: DomainSettings = Field(default_factory=DomainSettings)
+    domains: dict[str, DomainSettings] = Field(default_factory=dict)
     exclude_dirs: list[Text] = Field(default_factory=list)
     digestion: Digestion = Field(default_factory=Digestion)
+    dream: DreamSettings | None = None
     tools: Tools = Field(default_factory=Tools)
     backend: Literal["direct", "termdeck"] = "direct"
     parallelism: int = Field(default=3, ge=1)
@@ -166,11 +198,20 @@ class Config(Schema):
             raise ValueError("Define models and matching provider efforts")
         if self.digestion.model is not None or self.digestion.effort is not None:
             self.digestion.explicit()
+        if self.dream:
+            self.dream.explicit()
         return self
+
+    @staticmethod
+    def path(root: Path) -> Path:
+        settings = root / SETTINGS
+        if settings.is_symlink() or settings.parent.is_symlink():
+            raise ValueError("Linked project settings")
+        return settings if settings.exists() else root / CONFIG
 
     @classmethod
     def read(cls, root: Path) -> Self:
-        return cls.model_validate(tomllib.loads((root / CONFIG).read_text(encoding="utf-8")))
+        return cls.model_validate(tomllib.loads(cls.path(root).read_text(encoding="utf-8")))
 
     def named_model(self, model: str) -> tuple[Provider, str]:
         for provider, names in self.models.items():

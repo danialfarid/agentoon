@@ -138,7 +138,7 @@ class BrowserFixture {
           restart_reason:"", renew_reason:"", retirement_pending:false} : null,
       });
       win.AT = {
-        app, project: "alpha", selected: null,
+        app, project: "alpha", selected: null, items: [],
         item() { return win.taskItems.get(this.project + ":" + this.selected) || {title: this.selected}; },
         select(id) {
           if (this.app.activeFileKey != null) this.sessions.returnFromFile();
@@ -199,6 +199,7 @@ class BrowserFixture {
     await page.addScriptTag({content: source("at_sidebar.js")});
     await page.evaluate(() => {
       const host = document.createElement("div");
+      host.style.flex = "0 0 320px";
       const root = document.createElement("div");
       host.append(root);
       document.body.append(host);
@@ -208,7 +209,7 @@ class BrowserFixture {
       AT.items = [
         {id:"parent", parent_id:null, status:"active", title:"Parent task", extra:{kind:"task", interactive:true}},
         {id:"parent/worker", parent_id:"parent", status:"active", title:"Delegated worker",
-          extra:{kind:"domain", interactive:false, agent_terminal:"worker-terminal", agent_kind:"claude"}},
+          extra:{kind:"domain", owner:"example", interactive:false, agent_terminal:"worker-terminal", agent_kind:"claude"}},
       ];
       for (const item of AT.items) taskItems.set("alpha:" + item.id, item);
       const snapshot = bound("parent/worker", "worker-terminal", "running", false);
@@ -232,6 +233,8 @@ class BrowserFixture {
       ]);
     });
     await page.getByText("Delegated fixture response").waitFor();
+    assert.equal(await page.locator(".at-history-title-row .at-role-icon[data-role='domain'] svg").count(), 1);
+    assert.equal(await page.locator(".at-history-domain").textContent(), "example ·");
     await page.screenshot({path:"/Volumes/T1/data/trash/agentoon-integration2/ui-polishes/worker-view-delegated-row.png"});
   }
 
@@ -328,9 +331,11 @@ class BrowserFixture {
     assert.equal(await prompt.inputValue(), "later draft");
     await page.evaluate(() => AT.sessions.renew("left/leaf", AT.sessions.snapshot));
     assert.equal(await page.evaluate(() => requests.filter(r => r.options).length), 2);
-    await page.evaluate(() => { confirmRenew = true; return AT.sessions.renew("left/leaf", AT.sessions.snapshot); });
-    assert.equal(await page.evaluate(() => requests.filter(r => r.options).at(-1).options.body.action), "renew");
     assert.equal(await prompt.inputValue(), "later draft");
+    await prompt.press("Control+Enter");
+    await page.waitForFunction(() => AT.sessions.sid === "renew-alpha:left/leaf");
+    assert.equal(await page.evaluate(() => requests.filter(r => r.options).at(-1).options.body.action), "renew");
+    await prompt.fill("later draft");
 
     await page.evaluate(() => {
       const snapshot = bound("left/leaf", "renew-alpha:left/leaf");
@@ -693,7 +698,7 @@ class BrowserFixture {
     });
     await body.getByText("Open source initial 0", {exact: true}).waitFor({state: "detached"});
     assert.equal(await prompt.isVisible(), false);
-    assert.match(await page.locator(".at-session-notice").textContent(), /no longer authorized/);
+    assert.match(await page.locator(".at-session-notice").textContent(), /no longer available/);
     assert.equal(await page.evaluate(() => location.search), "?task=left%2Fleaf&focus=left");
   }
 
@@ -1026,7 +1031,7 @@ class BrowserFixture {
     const menu = page.locator("#fixture-lifecycle");
     const modal = page.locator("#restart-modal");
     const restart = menu.getByRole("button", {name:"Restart with settings…"});
-    const renew = menu.getByRole("button", {name:"Renew session…"});
+    const renew = menu.getByRole("button", {name:"Start fresh…"});
     await this.chooseStandaloneFixture(page, "lifecycle-standalone");
     await page.evaluate(() => {
       window.lifecycleSnapshot = responses.get("alpha:switch-bridge");
@@ -1059,22 +1064,16 @@ class BrowserFixture {
     const count = (await transitions()).length;
     await page.evaluate(() => { confirmRenew = false; showLifecycleMenu("switch-bridge"); });
     await renew.click();
-    await page.waitForFunction(() => !AT.sessions.transition);
+    await page.waitForFunction(() => AT.sessions.snapshot?.replacement === "renew");
     assert.equal((await transitions()).length, count);
-
+    await page.locator(".at-session-notice button").click();
+    await page.waitForFunction(() => AT.sessions.snapshot?.legacy_history);
     await page.evaluate(() => {
-      window.confirmReply = Promise.withResolvers();
-      const original = TermdeckDialogs.confirm;
-      TermdeckDialogs.confirm = (...args) => { window.confirmDisplayed = true; return original(...args); };
-    });
-    await renew.click();
-    await page.waitForFunction(() => window.confirmDisplayed === true);
-    await page.evaluate(() => {
+      const stale = {...AT.sessions.snapshot};
       lifecycleSnapshot.lifecycle = {...lifecycleSnapshot.lifecycle, token:"replacement-capability"};
-      confirmReply.resolve(true);
-      window.confirmReply = null;
+      return AT.sessions.renew("switch-bridge", stale);
     });
-    await page.getByText(/coordinator changed/).waitFor();
+    await page.getByText(/agent changed/).waitFor();
     assert.equal((await transitions()).length, count);
     await page.evaluate(() => {
       lifecycleSnapshot.lifecycle = {...lifecycleSnapshot.lifecycle, restart_reason:"Pending task question",
@@ -1127,7 +1126,7 @@ class BrowserFixture {
     });
     const managedLabels = await menu.getByRole("button").allTextContents();
     assert.ok(managedLabels.includes("Copy session id"));
-    assert.ok(!managedLabels.some(label => /Restart with settings|Renew session/.test(label)));
+    assert.ok(!managedLabels.some(label => /Restart with settings|Start fresh|Fork session/.test(label)));
     assert.equal((await transitions()).length, count);
     await page.evaluate(async () => {
       AT.select("switch-bridge");
@@ -1136,9 +1135,12 @@ class BrowserFixture {
       showLifecycleMenu("switch-bridge");
     });
     await renew.click();
+    await page.waitForFunction(() => AT.sessions.snapshot?.replacement === "renew");
+    await page.locator("#history-prompt").fill("Inspect the latest changes");
+    await page.locator("#history-prompt").press("Control+Enter");
     await page.waitForFunction(() => requests.filter(r => r.options).at(-1)?.options.body.action === "renew");
     assert.deepEqual((await transitions()).at(-1), {id:"switch-bridge", action:"renew", expected_session_id:null,
-      lifecycle_token:"replacement-capability", retry_retirement:false});
+      lifecycle_token:"replacement-capability", first_message:"Inspect the latest changes"});
     assert.equal(await page.evaluate(() => app.activeId), null);
     assert.equal(await page.evaluate(() => location.search), "?task=left%2Fleaf&focus=left");
   }

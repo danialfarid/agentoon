@@ -44,7 +44,7 @@ const SETTINGS_DEFAULTS = { sidebar_width: 400, files_panel_width: 0, sidebar_fo
   show_mtime: true, show_git_status: true, word_wrap: false, search_glob: "!*.json, !*.csv, !*.log", tree_file_glob: "", search_file_glob: "", excluded_file_glob: "!.*, !*.json, !*.csv, !*.log", keybindings: {},
   last_command: "codex", last_model: "codex", last_model_names: {}, last_permissions: { codex: "default", claude: "default", agy: "default", none: "default" },
   recent_terminal_hours: 24, disable_agent_effects: false,
-  show_terminal_icons: false, terminal_icon_agents: {}, terminal_icon_size: 12, history_mode: false, transcript_first_surface: "terminal", tall_webgl: true, notebook_open: false, notebook_left: -1, notebook_text: "", prompt_history: {}, md_prompt_queues: {}, selection_copy_history: [],
+  show_terminal_icons: false, terminal_icon_agents: {}, terminal_icon_size: 12, history_mode: false, transcript_first_surface: "terminal", tall_webgl: true, notebook_open: false, notebook_left: -1, notebook_text: "", md_prompt_queues: {}, selection_copy_history: [],
   notebook_notes: [], notebook_active_note_id: "", notebook_notes_initialized: false, md_prompt_drafts: {},
   show_terminal_age: true, sidebar_text_color: "#d5dbe5", vscode_keybindings: {},
   notify_attention: true, notify_agent_idle: true,
@@ -373,7 +373,12 @@ const SESSION_GROUP_HOVER_DELAY_MS = 700;
 // anyone who holds a moment too long on the first.
 const SESSION_PARENT_HOVER_DELAY_MS = 1500;
 const CLOSED_SESSIONS_INITIAL_DISPLAY = 50;
-const CLOSED_SESSIONS_MAX_DISPLAY = 100;
+const CLOSED_SESSIONS_MAX_DISPLAY = 500;
+const TERMINAL_SEARCH_SCOPES = {
+  conversation: { label: "Conversation", icon: "comment", detail: "Search tab titles, prompts, and replies. Skip tool calls and their output." },
+  tools: { label: "With tool calls", icon: "list-unordered", detail: "Also search tool calls, their output, and text in live terminals." },
+  title: { label: "Tab title only", icon: "tag", detail: "Search the names of open and recently closed tabs without searching transcripts." },
+};
 const TERMINAL_AGE_REFRESH_MS = 30000;
 // A snapshot is hard-wrapped at the width it was taken at, and cannot be rewrapped once written into the
 // buffer. A container that has not been laid out yet fits to a handful of columns, and saving then
@@ -584,6 +589,9 @@ const QUERY_RESPONSE_RE = /^(?:\x1b\[[?>=]?[\d;]*[Rcnu]|\x1b\[\?[\d;]*\$y|\x1bP[
 // also the arrow keys used to navigate a prompt. Mirrors the server's _TERMINAL_REPLY_RE.
 const TERMINAL_REPLY_RE = /\x1b\[[IO]|\x1b\[[0-9;]*n|\x1b\[[?>][0-9;]*c|\x1b\[[0-9;]*R|\x1b\[\?[0-9;]*\$y|\x1b\[\?[0-9;]*u|\x1b\[M[\s\S]{3}|\x1b\[<[0-9;]*[Mm]|\x1bP[\s\S]*?\x1b\\|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const PATH_LINK_RE = /(?:~\/|\.{1,2}\/|\/)?[\w@%+=.-]+(?:\/[\w@%+=.-]+)*\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+){0,2}/g;
+// A path with a folder in it that stops mid-row, with more of the row after it: how a path wrapped
+// inside a table cell looks on its first row.
+const CELL_PATH_FRAGMENT_RE = /(?<![\w@%+=.~\/-])(?:~|\.{1,2})?\/?[\w@%+=.-]+(?:\/[\w@%+=.-]*)+(?=\s+\S)/g;
 // A web address in plain text. Without this the path pattern read the host as a file:
 // "https://cisco.wd5.myworkdayjobs.com/Cisco_Careers/..." opened "/cisco.wd5.myworkdayjobs.com".
 const WEB_URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/g;
@@ -879,7 +887,7 @@ class TermdeckApp {
     this.closedExpanded = false;
     this.restoreLastClosedTerminalBusy = false;
     this.restoreLastClosedTerminalNeedsConfirmation = false;
-    this.closedDisplayLimit = CLOSED_SESSIONS_INITIAL_DISPLAY;
+    this.closedDisplayLimits = new Map();
     this.terminalSearchText = "";
     this.terminalSearchEditorOpen = false;
     this.terminalSearchFocusIndex = -1;
@@ -981,7 +989,7 @@ class TermdeckApp {
     this.terminalSearchClosedMatches = new Map();
     this.terminalTitleSearchResults = [];
     this.historySearchResults = [];
-    this.historySearchOperations = false;
+    this.terminalSearchScope = "conversation";
     this.terminalSearchGroupSimilar = false;
     this.terminalSearchAbort = null;
     this.terminalSearchTimer = 0;
@@ -1834,6 +1842,10 @@ class TermdeckApp {
     return sessions.filter((session) => this.worktreeIdForSession(session) === worktreeId);
   }
 
+  sidebarWorktreeSessions() {
+    return this.worktreeId === ALL_WORKTREES_ID ? this.sessionsForWorktree(this.stateWorktreeId()) : this.sessions;
+  }
+
   setInteractionWorktreeFromElement(element, fallbackSession = null) {
     if (this.worktreeId !== ALL_WORKTREES_ID) return;
     const worktreeId = String(element?.dataset?.worktreeId || this.worktreeIdForSession(fallbackSession)).trim();
@@ -2491,9 +2503,8 @@ class TermdeckApp {
       return;
     }
     this.setInteractionWorktreeFromElement(event.currentTarget, this.session(sessionId));
-    const selectedWorktreeId = this.stateWorktreeId();
-    const orderedIds = this.sidebarSessionIdsInRenderOrder()
-      .filter((id) => this.worktreeIdForSession(this.session(id)) === selectedWorktreeId);
+    const availableIds = new Set(this.sidebarWorktreeSessions().map((session) => session.session_id));
+    const orderedIds = this.sidebarSessionIdsInRenderOrder().filter((id) => availableIds.has(id));
     const multiSelect = event.metaKey || event.ctrlKey;
     if (event.shiftKey) {
       const anchorId = this.sidebarSelectionAnchorId && orderedIds.includes(this.sidebarSelectionAnchorId)
@@ -2524,14 +2535,14 @@ class TermdeckApp {
     if (!event.shiftKey && !multiSelect) this.collapseMobileSidebarAfterSelection();
   }
 
-  selectedSessionIdsForDrag(sessionId) {
-    const selectedWorktreeId = this.stateWorktreeId();
+  selectedSessionIdsForDrag(sessionId, availableSessions = this.sidebarWorktreeSessions()) {
+    const availableIds = new Set(availableSessions.map((session) => session.session_id));
     const selected = this.sidebarSelectedSessionIds.has(sessionId)
       ? [...this.sidebarSelectedSessionIds]
       : [sessionId];
     const order = new Map(this.sidebarSessionIdsInRenderOrder().map((id, index) => [id, index]));
     return [...new Set(selected)]
-      .filter((id) => !!this.session(id) && this.worktreeIdForSession(this.session(id)) === selectedWorktreeId)
+      .filter((id) => availableIds.has(id))
       .sort((left, right) => (order.get(left) ?? Number.MAX_SAFE_INTEGER) - (order.get(right) ?? Number.MAX_SAFE_INTEGER));
   }
 
@@ -2543,7 +2554,7 @@ class TermdeckApp {
       this.sidebarSelectionAnchorId = sessionId;
       this.applySidebarSelectionStyles();
     }
-    return this.selectedSessionIdsForDrag(sessionId);
+    return this.selectedSessionIdsForDrag(sessionId, this.sessionsForWorktree(this.stateWorktreeId()));
   }
 
   // A hold on a phone: the first one starts picking from just that terminal, later ones add to it.
@@ -2596,12 +2607,21 @@ class TermdeckApp {
 
   sessionOrderWithSelectedIdsAroundTarget(selectedIds, targetId, after = false) {
     const selected = new Set(selectedIds);
-    const order = this.sessionsForWorktree(this.stateWorktreeId()).map((session) => session.session_id)
+    const order = this.sidebarWorktreeSessions().map((session) => session.session_id)
       .filter((id) => !selected.has(id));
     const targetIndex = order.indexOf(targetId);
     if (targetIndex < 0) return order;
     order.splice(targetIndex + (after ? 1 : 0), 0, ...selectedIds);
     return order;
+  }
+
+  canDropSessionsIntoWorktreeLayout(sessionIds) {
+    const worktreeId = this.stateWorktreeId();
+    const selected = new Set(sessionIds);
+    return sessionIds.length > 0 && sessionIds.every((id) => {
+      const session = this.session(id);
+      return session && (this.worktreeIdForSession(session) === worktreeId || selected.has(session.spawned_by_session_id));
+    });
   }
 
   // The selected agents that are filed under an agent none of them is taking with them: filing one
@@ -3196,6 +3216,7 @@ class TermdeckApp {
   attachGroupDropTarget(element, groupId) {
     element.ondragover = (event) => {
       if (this.dragItem?.type !== "layout" || this.dragItem.kind !== "session") return;
+      if (!this.canDropSessionsIntoWorktreeLayout(this.sessionIdsFromDragItem(this.dragItem))) return;
       event.preventDefault();
       this.clearDragLandingIndicator();
       element.classList.add("drop-group");
@@ -3206,8 +3227,9 @@ class TermdeckApp {
     };
     element.ondrop = (event) => {
       if (this.dragItem?.type !== "layout" || this.dragItem.kind !== "session") return;
-      event.preventDefault();
       const sessionIds = this.sessionIdsFromDragItem(this.dragItem);
+      if (!this.canDropSessionsIntoWorktreeLayout(sessionIds)) return;
+      event.preventDefault();
       this.clearDragLandingIndicator();
       this.moveSelectedSessionsIntoGroup(sessionIds, groupId);
       this.dragItem = null;
@@ -3224,6 +3246,7 @@ class TermdeckApp {
       const source = this.dragItem;
       if (!source || source.type !== "layout" || source.token === targetToken ||
           (source.worktreeId && source.worktreeId !== this.stateWorktreeId())) return;
+      if (source.kind === "session" && !this.canDropSessionsIntoWorktreeLayout(this.sessionIdsFromDragItem(source))) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = "move";
       this.clearDragLandingIndicator();
@@ -3240,6 +3263,7 @@ class TermdeckApp {
           (!source.worktreeId || source.worktreeId === this.stateWorktreeId())) {
         if (source.kind === "session") {
           const sessionIds = this.sessionIdsFromDragItem(source);
+          if (!this.canDropSessionsIntoWorktreeLayout(sessionIds)) return;
           // The zones sit at the list's top level, so a spawned child dropped into one is leaving
           // its stack -- the same escape a drop onto an outside row performs. Without the un-file
           // first, the layout move below runs against a row that is not drawn from the layout and
@@ -4670,8 +4694,12 @@ class TermdeckApp {
         // that follows reopen it, so a second click could never close it.
         if (id === "context-menu" && this.statsMaintenanceMenuOpen() && e.target.closest?.("#bottombar-stats")) continue;
         if (id === "settings-popover" && e.target.closest?.("#settings-gear")) continue;
+        if (id === "context-menu") {
+          if (this.contextMenuTarget?.type === "terminal-search-scope" && this.contextMenuTarget.anchor?.contains(e.target)) continue;
+          this.closeContextMenu();
+          continue;
+        }
         pop.classList.add("hidden");
-        if (id === "context-menu") this.contextMenuTarget = null;
       }
       const headerAddMenu = this.$("header-add-menu");
       if (headerAddMenu && !headerAddMenu.classList.contains("hidden") && !headerAddMenu.contains(e.target) &&
@@ -4948,11 +4976,11 @@ class TermdeckApp {
       void this.insertHistoryAttachmentFiles(historyInteraction(), files);
     });
     historyPrompt.addEventListener("dragover", (event) => {
-      const sessionId = this.sessionIdFromDragDataTransfer(event.dataTransfer);
-      if (sessionId) {
+      if (this.isSessionDrag(event.dataTransfer)) {
         event.preventDefault();
         event.stopPropagation();
-        event.dataTransfer.dropEffect = "copy";
+        // "move", the one effect a terminal row's drag allows: any other refuses the drop outright.
+        event.dataTransfer.dropEffect = "move";
         historyPrompt.classList.add("session-drop-target");
         return;
       }
@@ -4990,11 +5018,10 @@ class TermdeckApp {
     });
     const historyArea = this.$("history-area");
     historyArea.addEventListener("dragover", (event) => {
-      const sessionId = this.sessionIdFromDragDataTransfer(event.dataTransfer);
-      if (!sessionId) return;
+      if (!this.isSessionDrag(event.dataTransfer)) return;
       event.preventDefault();
       event.stopPropagation();
-      event.dataTransfer.dropEffect = "copy";
+      event.dataTransfer.dropEffect = "move";
       historyArea.classList.add("session-drop-target");
     });
     historyArea.addEventListener("dragleave", (event) => {
@@ -5069,7 +5096,7 @@ class TermdeckApp {
     // Cmd+B is a browser bookmark/sidebar shortcut on macOS. Capture the
     // configured TermDeck bindings before the browser gets a chance to act.
     window.addEventListener("keydown", (e) => {
-      if (!e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "b") return;
+      if (this.agentoonDesktop || !e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "b") return;
       if (!this.$("keys-backdrop").classList.contains("hidden") ||
           !this.$("modal-backdrop").classList.contains("hidden")) return;
       const actionId = this.bindingMap()[this.eventToBinding(e)];
@@ -5079,7 +5106,7 @@ class TermdeckApp {
       this.runAction(actionId);
     }, true);
     window.addEventListener("keydown", (e) => {
-      if (!this.isRecentTerminalsShortcut(e) || !this.$("keys-backdrop").classList.contains("hidden") ||
+      if (this.agentoonDesktop || !this.isRecentTerminalsShortcut(e) || !this.$("keys-backdrop").classList.contains("hidden") ||
           !this.$("modal-backdrop").classList.contains("hidden")) return;
       const actionId = this.bindingMap()[this.eventToBinding(e)];
       if (actionId !== "recent-terminals") return;
@@ -5157,7 +5184,9 @@ class TermdeckApp {
       if (e.key === "Escape" && !this.$("context-menu").classList.contains("hidden")) {
         e.preventDefault();
         e.stopPropagation();
+        const scope = this.contextMenuTarget?.type === "terminal-search-scope" ? this.contextMenuTarget.anchor : null;
         this.closeContextMenu();
+        scope?.focus({ preventScroll: true });
         return;
       }
       if (!this.vscodeMode && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f" &&
@@ -5238,10 +5267,10 @@ class TermdeckApp {
     });
     this.installTerminalSizeDebugOverlay();
     this.initializeMobileConnectionWarning();
+    setTimeout(() => void this.checkForUpdates(), 1200);
+    setInterval(() => void this.checkForUpdates(), UPDATE_CHECK_INTERVAL_MS);
     if (!this.agentoonDesktop) {
       void this.initializeRemoteIdleMode();
-      setTimeout(() => void this.checkForUpdates(), 1200);
-      setInterval(() => void this.checkForUpdates(), UPDATE_CHECK_INTERVAL_MS);
       setTimeout(() => void this.checkRemoteSignIn(), 1500);
       setInterval(() => void this.checkRemoteSignIn(), REMOTE_SIGNIN_CHECK_INTERVAL_MS);
     }
@@ -5597,8 +5626,11 @@ class TermdeckApp {
     if (!this.initialLoadComplete) this.showInitialLoadingState();
     let sessions, closed;
     try {
+      const projectQuery = this.projectQuery();
+      const closedQuery = new URLSearchParams(projectQuery);
+      closedQuery.set("sidebar", "true");
       const [sessionsRes, closedRes] = await Promise.all(
-        [fetch("/api/sessions" + this.projectQuery()), fetch("/api/closed" + this.projectQuery())]);
+        [fetch("/api/sessions" + projectQuery), fetch(`/api/closed?${closedQuery}`)]);
       if (this.remoteLoginRequired(sessionsRes)) return;
       sessions = await sessionsRes.json();
       closed = await closedRes.json();
@@ -6536,9 +6568,9 @@ class TermdeckApp {
     const worktreeRow = this.$("worktree-header-row");
     const projectRow = this.$("project-header-row");
     if (!button || !worktreeRow || !projectRow) return;
-    // Home is the worktree row's right end, clear of row 1; views without a worktree
-    // row (all-projects, worktree-less, vscode) fall back to row 1 after the + button.
-    const home = worktreeRow.classList.contains("hidden") ? projectRow : worktreeRow;
+    // Agentoon keeps the request controls on the second header row, including without a worktree.
+    // Other views without a worktree row place the bell after the + button.
+    const home = worktreeRow.classList.contains("hidden") && !this.agentoonDesktop ? projectRow : worktreeRow;
     if (button.parentElement !== home) home.appendChild(button);
   }
 
@@ -6919,6 +6951,12 @@ class TermdeckApp {
     };
   }
 
+  // Until the drop the browser hides a drag's data (getData answers ""), so a target deciding whether to
+  // accept a dragged terminal can only look at the kinds of data the drag carries.
+  isSessionDrag(dataTransfer) {
+    return [...(dataTransfer?.types || [])].includes("application/x-termdeck-session-id");
+  }
+
   sessionIdFromDragDataTransfer(dataTransfer) {
     if (!dataTransfer) return "";
     const explicitId = String(dataTransfer.getData("application/x-termdeck-session-id") || "").trim();
@@ -6967,6 +7005,10 @@ class TermdeckApp {
       this.setInteractionWorktreeFromElement(item);
       const sessionId = kind === "session" ? token.slice("session:".length) : null;
       const sessionIds = sessionId ? this.selectedSessionIdsForDrag(sessionId) : [];
+      if (sessionId && !sessionIds.length) {
+        event.preventDefault();
+        return;
+      }
       const tokens = kind === "session" ? sessionIds.map((id) => `session:${id}`) : [token];
       if (sessionId) {
         this.sidebarSelectedSessionIds = new Set(sessionIds);
@@ -6994,9 +7036,17 @@ class TermdeckApp {
       const sourceSessionIds = this.sessionIdsFromDragItem(source);
       const targetId = kind === "session" ? token.slice("session:".length) : null;
       if (targetId && sourceSessionIds.includes(targetId)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "move";
+      const allowLayoutDrop = source.kind !== "session" || this.canDropSessionsIntoWorktreeLayout(sourceSessionIds);
+      const acceptDrop = () => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+      };
       if (source.kind === "session" && kind === "group") {
+        if (!allowLayoutDrop) {
+          this.clearDragLandingIndicator();
+          return;
+        }
+        acceptDrop();
         const rect = item.getBoundingClientRect();
         const edgeDrop = event.clientY <= rect.top + rect.height * 0.25 || event.clientY >= rect.bottom - rect.height * 0.25;
         this.clearDragLandingIndicator();
@@ -7012,6 +7062,7 @@ class TermdeckApp {
       // layout -- the order changed and nothing on screen did.
       const spawnParentId = this.spawnDropParentFor(targetId, sourceSessionIds);
       if (spawnParentId) {
+        acceptDrop();
         // The group around this row is a drop target too, and it is this row's ancestor. Without this
         // the event bubbles into it, it clears the indicator raised here and raises its own, so the
         // highlight lands on the whole group rather than the row the pointer is actually over.
@@ -7027,6 +7078,7 @@ class TermdeckApp {
       // other or make a group of two agents that already share one.
       const settledParentId = kind === "session" ? this.stackParentAlreadyHolding(targetId, sourceSessionIds) : "";
       if (settledParentId && settledParentId === targetId) {
+        acceptDrop();
         event.stopPropagation();
         this.clearDragLandingIndicator();
         const parent = this.session(settledParentId);
@@ -7041,11 +7093,12 @@ class TermdeckApp {
       // Over a sibling the edges reorder and a held middle files under it, nesting one agent in another.
       const holdToFile = source.kind === "session" && kind === "session" && !!targetId &&
         this.canFileUnderSession(targetId, sourceSessionIds);
-      const holdToCreate = source.kind === "session" && kind === "session" && !settledParentId &&
+      const holdToCreate = allowLayoutDrop && source.kind === "session" && kind === "session" && !settledParentId &&
         !sourceGroupIds.length && !targetGroup;
       const centerDrop = (holdToCreate || holdToFile) && event.clientY >= rect.top + rect.height * 0.25 &&
         event.clientY <= rect.top + rect.height * 0.75;
       if (centerDrop) {
+        acceptDrop();
         // The stack around a sibling would otherwise take the event and replace this row's hold.
         if (settledParentId) event.stopPropagation();
         this.holdOverSessionRow(item, token, targetId, source.token, holdToCreate);
@@ -7056,6 +7109,8 @@ class TermdeckApp {
       // stack, so the row being pointed at shows a label with no indicator under it.
       if (settledParentId) event.stopPropagation();
       this.clearDragLandingIndicator();
+      if (!allowLayoutDrop && !settledParentId) return;
+      acceptDrop();
       const after = event.clientY >= rect.top + rect.height / 2;
       const moveLabel = source.kind === "group" ? "move group" : "move";
       this.setDragLandingMode(item, after ? "drop-after" : "drop-before", `${moveLabel} ${after ? "after" : "before"}`);
@@ -7122,6 +7177,11 @@ class TermdeckApp {
           this.queueSessionOrderMove(reordered, targetId, reorderAfter);
           this.sessions = this.applySessionOrder(this.sessions);
           this.renderList();
+          this.clearDragLandingIndicator();
+          this.dragItem = null;
+          return;
+        }
+        if (source.kind === "session" && !this.canDropSessionsIntoWorktreeLayout(sourceSessionIds)) {
           this.clearDragLandingIndicator();
           this.dragItem = null;
           return;
@@ -7477,7 +7537,8 @@ class TermdeckApp {
 
   terminalSearchPlaceholder() {
     const groupName = this.terminalSearchGroupName();
-    return groupName ? `search ${groupName}` : "search terminal names and conversations";
+    if (groupName) return `search ${groupName}`;
+    return this.terminalSearchScope === "title" ? "search tab titles" : "search terminals and conversations";
   }
 
   updateTerminalSearchEditorScope() {
@@ -7485,21 +7546,74 @@ class TermdeckApp {
     if (input) input.placeholder = this.terminalSearchPlaceholder();
     const summary = this.$("terminal-search-summary");
     if (summary && !this.terminalSearchText.trim()) summary.textContent = "";
-    this.updateTerminalSearchScopeLabel();
+    this.updateTerminalSearchScopeButton(this.$("terminal-search-scope"));
   }
 
-  updateTerminalSearchScopeLabel(element = null) {
-    const scope = element || this.$("terminal-search-scope");
-    const glyph = scope?.querySelector(".codicon");
-    if (!scope || !glyph) return;
-    const operations = this.historySearchOperations;
-    glyph.className = `codicon ${operations ? "codicon-list-unordered" : "codicon-comment"}`;
-    scope.title = operations
-      ? "Transcript scope: all output, including tool calls. Click for conversation only."
-      : "Transcript scope: conversation only. Click to include tool calls (all output).";
-    scope.setAttribute("aria-label", scope.title);
-    scope.setAttribute("aria-pressed", String(operations));
-    scope.classList.toggle("on", operations);
+  updateTerminalSearchScopeButton(button) {
+    if (!button) return;
+    const scope = TERMINAL_SEARCH_SCOPES[this.terminalSearchScope];
+    button.querySelector(".terminal-search-scope-icon").className = `terminal-search-scope-icon codicon codicon-${scope.icon}`;
+    button.setAttribute("aria-label", `Search scope: ${scope.label}`);
+    button.title = `${scope.label} — ${scope.detail}`;
+  }
+
+  toggleTerminalSearchScopeMenu(anchor) {
+    this.toggleSearchScopeMenu(anchor, TERMINAL_SEARCH_SCOPES, this.terminalSearchScope, "Terminal search scope", (value) => {
+      this.terminalSearchScope = value;
+      this.updateTerminalSearchEditorScope();
+      this.$("terminal-search-input")?.focus({ preventScroll: true });
+      clearTimeout(this.terminalSearchTimer);
+      void this.runTerminalSearch();
+    });
+  }
+
+  // The scope menu under a search field, shared with Agentoon's request search: the current scope is checked,
+  // arrow keys / Home / End move, Enter or a click picks, Escape and a second toggle return to the anchor.
+  toggleSearchScopeMenu(anchor, scopes, current, label, pick) {
+    const menu = this.$("context-menu");
+    if (!menu.classList.contains("hidden") && this.contextMenuTarget?.type === "terminal-search-scope") {
+      this.closeContextMenu();
+      return;
+    }
+    const choices = document.createElement("div");
+    choices.setAttribute("role", "menu");
+    choices.setAttribute("aria-label", label);
+    const options = [];
+    for (const [value, scope] of Object.entries(scopes)) {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "context-item terminal-search-scope-choice";
+      option.setAttribute("role", "menuitemradio");
+      option.setAttribute("aria-checked", String(value === current));
+      option.title = scope.detail;
+      const icon = document.createElement("span");
+      icon.className = `codicon codicon-${scope.icon}`;
+      icon.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = scope.label;
+      option.append(icon, text);
+      option.onclick = () => {
+        this.closeContextMenu();
+        pick(value);
+      };
+      options.push(option);
+      choices.appendChild(option);
+    }
+    choices.onkeydown = (event) => {
+      const index = options.indexOf(event.target);
+      if (index < 0 || !["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1 :
+        (index + (event.key === "ArrowUp" ? -1 : 1) + options.length) % options.length;
+      options[next].focus({ preventScroll: true });
+    };
+    menu.replaceChildren(choices);
+    this.contextMenuTarget = { type: "terminal-search-scope", anchor };
+    anchor.setAttribute("aria-expanded", "true");
+    const rect = anchor.getBoundingClientRect();
+    this.positionContextMenu(menu, rect.left, rect.bottom + 4);
+    choices.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
   }
 
   createTerminalSearchEditor() {
@@ -7509,14 +7623,14 @@ class TermdeckApp {
     scope.id = "terminal-search-scope";
     scope.type = "button";
     scope.className = "section-toggle terminal-search-scope";
-    scope.innerHTML = '<span class="codicon codicon-comment"></span>';
+    scope.setAttribute("aria-haspopup", "menu");
+    scope.setAttribute("aria-controls", "context-menu");
+    scope.setAttribute("aria-expanded", "false");
+    scope.innerHTML = '<span class="terminal-search-scope-icon" aria-hidden="true"></span><span class="codicon codicon-chevron-down" aria-hidden="true"></span>';
+    this.updateTerminalSearchScopeButton(scope);
     scope.onclick = (event) => {
-      event.preventDefault();
       event.stopPropagation();
-      this.historySearchOperations = !this.historySearchOperations;
-      this.updateTerminalSearchScopeLabel(scope);
-      clearTimeout(this.terminalSearchTimer);
-      this.runTerminalSearch();
+      this.toggleTerminalSearchScopeMenu(scope);
     };
     const input = document.createElement("input");
     input.id = "terminal-search-input";
@@ -7556,7 +7670,6 @@ class TermdeckApp {
     row.className = "terminal-search-row";
     row.append(input, scope);
     bar.append(row, summary);
-    this.updateTerminalSearchScopeLabel(scope);
     return bar;
   }
 
@@ -7591,6 +7704,7 @@ class TermdeckApp {
   }
 
   closeTerminalSearchEditor() {
+    if (this.contextMenuTarget?.type === "terminal-search-scope") this.closeContextMenu();
     clearTimeout(this.terminalSearchTimer);
     this.hideTerminalSearchHoverPopup();
     if (this.terminalSearchAbort) this.terminalSearchAbort.abort();
@@ -8033,7 +8147,7 @@ class TermdeckApp {
     context.textContent = "loading context…";
     try {
       const params = new URLSearchParams({ source: snippet.source_path, line: String(snippet.line || 1), radius: "6",
-        q: this.terminalSearchText, include_operations: String(this.historySearchOperations) });
+        q: this.terminalSearchText, include_operations: String(this.terminalSearchScope === "tools") });
       const response = await fetch(`/api/history-context?${params}`);
       if (!response.ok) throw new Error("history context unavailable");
       const payload = await response.json();

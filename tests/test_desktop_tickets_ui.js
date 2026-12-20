@@ -8,6 +8,10 @@ const asset = (name, encoding = "utf8") => fs.readFileSync(path.join(staticDir, 
 const fixtureUrl = "https://tickets.fixture.invalid/";
 const appSource = asset("app.js");
 const rootEstimates = "#at-tree > .at-branch > .at-row .at-ticket-estimates";
+// ⌘⇧S conversation scopes: what the routed /api/history-search and /api/at/tickets/sessions answer, and what was asked.
+const search = {requests: [], delays: {}, results: {}, owners: {
+  "sid-c": "north/tasks/c", "claude:conv-a": "north/tasks/a", "codex:conv-done": "north/tasks/a/Complete",
+}};
 
 async function installFixture(page, sidebarWidth, standalone = false) {
   await page.setContent(`
@@ -158,6 +162,16 @@ async function installFixture(page, sidebarWidth, standalone = false) {
   if (standalone) return;
   const parent = page.locator('.at-row[data-task-id="north/tasks/b"]');
   await parent.waitFor();
+  // Q4: estimates are part of scheduling; while it is off, no row menu offers them.
+  const editEstimates = page.locator(".at-task-menu").getByRole("button", {name: /Edit estimates/});
+  await parent.getByRole("button", {name: /More actions/}).click();
+  await page.locator(".at-task-menu").waitFor();
+  assert.equal(await editEstimates.count(), 0);
+  await page.evaluate(() => AT.sidebar.popup.close());
+  await page.getByRole("button", {name: "Show task scheduling"}).click();
+  await parent.getByRole("button", {name: /More actions/}).click();
+  assert.equal(await editEstimates.count(), 1);
+  await page.evaluate(() => AT.sidebar.popup.close());
   await revealChild(parent, page.locator('.at-row[data-task-id="north/tasks/b/worker"]'), "backlog");
   await page.evaluate(() => { sideClicks = 0; });
 }
@@ -199,13 +213,13 @@ async function checkMetadata(page, sidebarWidth) {
   assert.notEqual(await date.textContent(), "2028-01-05");
   assert.equal(await page.locator("#at-tree time").count(), 1);
   assert.equal(await worker.locator(".at-ticket-estimates").count(), 1);
-  assert.equal(await worker.locator(".at-kind.codicon-code").getAttribute("title"), "Coder request");
+  assert.equal(await worker.locator('.at-kind[data-role="code"]').getAttribute("title"), "Coder request");
 
   const layout = await parent.evaluate(row => {
     const bounds = row.getBoundingClientRect();
     const cells = [...row.querySelectorAll(":scope > button, .at-ticket-estimates, time, .at-ticket-time, .at-ticket-count")]
       .filter(cell => cell.getClientRects().length > 0).map(cell => cell.getBoundingClientRect());
-    return {bounds, cells, title: row.querySelector(".at-task-title").getBoundingClientRect(), text: row.querySelector(".at-task-title").title};
+    return {bounds, cells, title: row.querySelector(".at-task-title").getBoundingClientRect(), text: row.querySelector(".at-row-usage").textContent};
   });
   assert.match(layout.text, /Analyze quarterly reporting coverage/);
   assert.ok(layout.title.width >= 76, `usable title at ${sidebarWidth}px; got ${layout.title.width}px`);
@@ -214,6 +228,16 @@ async function checkMetadata(page, sidebarWidth) {
   assert.equal(layout.bounds.height, 35, `sidebar row height at ${sidebarWidth}px`);
   assert.ok(layout.cells.every(cell => Math.abs(middle(cell) - middle(layout.title)) <= 2),
             `metadata, title and controls share one line at ${sidebarWidth}px`);
+  assert.ok((await parent.locator(".at-toggle").boundingBox()).x < (await parent.locator(".at-kind").boundingBox()).x);
+  if (await page.evaluate(() => matchMedia("(hover: hover) and (pointer: fine)").matches)) {
+    await page.mouse.move(1100, 400);
+    const more = parent.getByRole("button", {name: /More actions/});
+    assert.equal(await more.evaluate(button => getComputedStyle(button).opacity), "0");
+    await parent.hover();
+    assert.equal(await more.evaluate(button => getComputedStyle(button).opacity), "1");
+    assert.equal(await parent.locator(".at-add").isVisible(), true);
+    await page.mouse.move(1100, 400);
+  }
 }
 
 function geometry(button) {
@@ -580,7 +604,7 @@ async function checkCreateAndStatus(page) {
   await form.getByRole("button", {name: "Create"}).click();
   await form.waitFor({state: "detached"});
   assert.deepEqual(await page.evaluate(() => calls.at(-1).body), {
-    description: "New root", goal: "A **goal**.", parent: null, owner: ".",
+    description: "New root", goal: "A **goal**.", parent: null, owner: ".", status: "backlog", permission: "workspace-write",
   });
   await page.evaluate(async () => {
     const previous = calls.length;
@@ -600,6 +624,62 @@ async function checkCreateAndStatus(page) {
   assert.deepEqual(await page.evaluate(() => calls.at(-1).body), {id: "north/tasks/a", status: "in_progress"});
   await page.evaluate(() => { AT.app.projectSlug = AT.project; });
   await form.getByRole("button", {name: "Cancel"}).click();
+
+  // One step (Q1): the form carries the prompt footer's agent settings. ⌘↵ creates and starts with the
+  // description as first message; ⌥↵ creates in Backlog without starting; Create keeps the two-step path.
+  await page.evaluate(() => {
+    window.started = [];
+    AT.sessions.launchControls = host => {
+      const controls = document.createElement("div");
+      controls.className = "at-launch-picker";
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Permission");
+      select.append(new Option("Read only", "read-only"), new Option("Accept edits", "accept-edits"));
+      controls.append(select);
+      host.append(controls);
+      return {controls, permission: select, choice: () => ({model: "codex:fixture-model", effort: "high", permission: select.value})};
+    };
+    AT.sessions.startCreated = async (id, choice, text) => { started.push({id, choice, text}); return true; };
+    results.respond = (route, request) => {
+      const id = "north/tasks/created-" + calls.length;
+      AT.items = [...AT.items, {...AT.item("north/tasks/c"), id, parent_id: null, title: request.body.description,
+        status: request.body.status === "active" ? "in_progress" : "backlog"}];
+      return {id};
+    };
+    AT.tickets.create(null, undefined, document.getElementById("rows"), "active");
+  });
+  await form.getByLabel("Title").fill("Started at once");
+  await form.getByLabel("Description").fill("First message");
+  assert.equal(await form.getByRole("button", {name: "Create & start"}).isVisible(), true);
+  assert.equal(await form.locator("select.at-ticket-select").count(), 0, "one Permission control, the footer's");
+  await form.getByLabel("Description").press("Meta+Enter");
+  await form.waitFor({state: "detached"});
+  const startedBody = await page.evaluate(() => calls.at(-1).body);
+  assert.deepEqual(startedBody, {description: "Started at once", goal: "First message", parent: null, owner: ".",
+    status: "active", permission: "read-only"});
+  await page.waitForFunction(() => started.length === 1);
+  const first = await page.evaluate(() => ({...started[0], selected: AT.selected}));
+  assert.deepEqual(first.choice, {model: "codex:fixture-model", effort: "high", permission: "read-only"});
+  assert.equal(first.text, "First message");
+  assert.equal(first.selected, first.id);
+
+  await page.evaluate(() => AT.tickets.create(null, undefined, document.getElementById("rows"), "active"));
+  await form.getByLabel("Title").fill("Later");
+  await form.getByLabel("Permission").selectOption("accept-edits");
+  await form.getByLabel("Title").press("Alt+Enter");
+  await form.waitFor({state: "detached"});
+  assert.deepEqual(await page.evaluate(() => calls.at(-1).body), {description: "Later", goal: "Later", parent: null,
+    owner: ".", status: "backlog", permission: "workspace-write"});
+  await page.waitForFunction(() => AT.item(AT.selected)?.title === "Later");
+  assert.equal(await page.evaluate(() => started.length), 1, "Backlog does not start");
+
+  await page.evaluate(() => AT.tickets.create(null, undefined, document.getElementById("rows"), "active"));
+  await form.getByLabel("Title").fill("Two steps");
+  await form.getByRole("button", {name: "Create", exact: true}).click();
+  await form.waitFor({state: "detached"});
+  assert.equal(await page.evaluate(() => calls.at(-1).body.status), "active");
+  assert.equal(await page.evaluate(() => started.length), 1, "Create alone leaves the start to the prompt");
+  await page.evaluate(() => { delete AT.sessions.launchControls; delete AT.sessions.startCreated; delete results.respond; });
 }
 
 async function dragDescription(page, distance, mobile) {
@@ -839,10 +919,166 @@ async function routeFixture(page, requested, failures) {
     if (route.request().url() === fixtureUrl && route.request().isNavigationRequest()) {
       return route.fulfill({status: 200, contentType: "text/html", body: "<!doctype html><title>Tickets fixture</title>"});
     }
+    const requestUrl = new URL(route.request().url());
+    if (requestUrl.pathname === "/api/at/request-usage" && route.request().method() === "GET") {
+      const id = requestUrl.searchParams.get("id");
+      return route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({
+        id, coverage: "empty", input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 0,
+        cost_usd: null, models: [],
+      })});
+    }
+    if (requestUrl.pathname === "/api/history-search" || requestUrl.pathname === "/api/at/tickets/sessions") {
+      search.requests.push(requestUrl.pathname + requestUrl.search);
+      const query = requestUrl.searchParams.get("q");
+      const body = requestUrl.pathname === "/api/at/tickets/sessions" ? {owners: search.owners}
+        : {indexing: false, degraded: false, results: search.results[query] || []};
+      return new Promise(resolve => setTimeout(resolve, search.delays[query] || 0))
+        .then(() => route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify(body)}))
+        .catch(() => {});
+    }
     requested.push(route.request().url());
     return route.abort();
   });
   await page.goto(fixtureUrl);
+}
+
+async function checkSearchScope(page) {
+  const result = (fields, line, count = 1) => ({agent_kind: "claude", count, matches: [{line_no: 4, text: line}], ...fields});
+  search.results.ledger = [
+    result({open_session_id: "sid-c", agent_kind: "codex", agent_session_id: "conv-c"}, "codex said: the ledger totals are reconciled"),
+    result({closed_session_id: "closed-a", agent_session_id: "conv-a"}, "We moved the ledger import to the nightly job, then reran it", 3),
+    result({agent_session_id: "conv-a", is_subagent: true, parent_agent_session_id: "conv-a"}, "subagent: ledger rows", 2),
+    result({open_session_id: "sid-elsewhere", agent_session_id: "conv-x"}, "a ledger in another project"),
+    result({agent_kind: "codex", agent_session_id: "conv-done"}, "done request: ledger archived"),
+  ];
+  search.results.slow = [result({open_session_id: "sid-c"}, "stale slow answer")];
+  search.delays.slow = 900;
+  search.results.quick = [result({closed_session_id: "closed-a", agent_session_id: "conv-a"}, "the quick fix landed")];
+  await page.evaluate(() => {
+    if (!document.getElementById("context-menu")) {
+      document.body.append(Object.assign(document.createElement("div"), {id: "context-menu", className: "hidden"}));
+    }
+    AT.app.positionContextMenu ||= menu => menu.classList.remove("hidden");
+    // The fixture loads no keybinding table; row arrow keys go through the sidebar's shortcut check first.
+    AT.app.bindingMap = () => ({});
+    AT.item("north/tasks/c").notes = "Crossing at the zebra";
+    AT.sidebar.setSearchOpen(true);
+  });
+  const input = page.locator("#at-request-search input");
+  const scope = page.locator("#at-request-search").getByRole("button", {name: /^Search scope:/});
+  const status = page.locator(".at-search-status");
+  const rows = () => page.locator("#at-tree .at-row[data-task-id]").evaluateAll(nodes => nodes.map(node => node.dataset.taskId));
+  const hit = id => page.locator(`#at-tree .at-row[data-task-id="${id}"] + .at-search-hit`);
+  // Default scope: today's in-browser filter, no request.
+  assert.equal(await scope.getAttribute("aria-label"), "Search scope: Requests");
+  assert.equal(await scope.getAttribute("aria-haspopup"), "menu");
+  assert.equal(await scope.getAttribute("aria-expanded"), "false");
+  await input.fill("zebra");
+  assert.deepEqual(await rows(), ["north/tasks/c"]);
+  assert.equal(await status.isVisible(), false);
+  assert.equal(search.requests.length, 0);
+  // ⌥↓ opens TermDeck's scope menu on the current scope; arrows and Enter pick Titles.
+  await input.press("Alt+ArrowDown");
+  const menu = page.getByRole("menu", {name: "Request search scope"});
+  await menu.waitFor();
+  assert.equal(await scope.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(await menu.getByRole("menuitemradio").allTextContents(), ["Requests", "Titles", "Conversations", "With tool calls"]);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Requests");
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-checked")), "true");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  assert.equal(await menu.isVisible(), false);
+  assert.equal(await scope.getAttribute("aria-label"), "Search scope: Titles");
+  assert.equal(await scope.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector("#at-request-search input")), true);
+  assert.equal(await page.evaluate(() => localStorage.getItem("agentoon.request-search.scope")), "titles");
+  assert.deepEqual(await rows(), []);
+  assert.equal(await page.locator("#at-sidebar .header-picker-empty").textContent(), "No matching requests");
+  await input.fill("backfill");
+  assert.deepEqual(await rows(), ["north/tasks/b"]);
+  assert.equal(search.requests.length, 0);
+  // Conversations: request matches at once, then transcript hits on their rows; other projects' sessions stay out.
+  await input.fill("ledger");
+  await input.press("Alt+ArrowDown");
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".at-search-status")?.textContent.includes("conversation hit"));
+  assert.equal(await scope.getAttribute("aria-label"), "Search scope: Conversations");
+  assert.ok(search.requests.includes("/api/history-search?q=ledger&include_operations=false"), search.requests.join());
+  assert.ok(search.requests.includes("/api/at/tickets/sessions?project=sandbox"));
+  assert.equal(await status.textContent(), "3 requests with 7 conversation hits");
+  assert.equal(await status.getAttribute("role"), "status");
+  assert.deepEqual((await rows()).sort(), ["north/tasks/a", "north/tasks/a/Complete", "north/tasks/c"]);
+  assert.match(await hit("north/tasks/c").textContent(), /ledger totals are reconciled$/);
+  assert.equal(await hit("north/tasks/c").locator(".at-search-hit-count").count(), 0);
+  assert.equal(await hit("north/tasks/c").locator("mark").textContent(), "ledger");
+  assert.equal(await hit("north/tasks/a").locator(".at-search-hit-count").textContent(), "5 hits");
+  assert.match(await hit("north/tasks/a").getAttribute("aria-label"),
+    /^Open Analyze quarterly reporting coverage at the conversation match: .*ledger import.* \(5 hits\)$/);
+  assert.match(await hit("north/tasks/a/Complete").textContent(), /ledger archived/);
+  // With tool calls asks with operations, at once on the pick.
+  const before = search.requests.length;
+  await input.press("Alt+ArrowDown");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector(".at-search-status")?.textContent.includes("conversation hit"));
+  assert.ok(search.requests.slice(before).includes("/api/history-search?q=ledger&include_operations=true"));
+  assert.equal(await page.evaluate(() => localStorage.getItem("agentoon.request-search.scope")), "tools");
+  // Fast typing: the slow answer for an earlier query is aborted and never painted.
+  await input.fill("slow");
+  await page.waitForFunction(() => document.querySelector(".at-search-status")?.textContent === "Searching conversations…");
+  await page.waitForTimeout(450);
+  assert.ok(search.requests.some(url => url.startsWith("/api/history-search?q=slow")));
+  await input.fill("quick");
+  await page.waitForFunction(() => document.querySelector(".at-search-status")?.textContent.includes("conversation hit"));
+  await page.waitForTimeout(700);
+  assert.deepEqual(await rows(), ["north/tasks/a"]);
+  assert.match(await hit("north/tasks/a").textContent(), /quick fix landed/);
+  assert.equal(await page.locator(".at-search-hit", {hasText: "stale slow answer"}).count(), 0);
+  // An empty result says so.
+  await input.fill("nothing-here");
+  await page.waitForFunction(() => document.querySelector(".at-search-status")?.textContent === "No conversation hits");
+  assert.deepEqual(await rows(), []);
+  // Keyboard only: ↓ from the field to the row, ↓ to its hit, Enter opens the earlier session at the hit.
+  await page.evaluate(() => {
+    const body = Object.assign(document.createElement("div"), {id: "history-body"});
+    document.getElementById("main").append(body);
+    window.opened = [];
+    const sessions = AT.sessions;
+    sessions.current = () => true;
+    sessions.openHistory = async entry => {
+      opened.push(entry.key);
+      body.replaceChildren(...["first turn", "The quick fix landed after the rerun", "last turn"].map(text =>
+        Object.assign(document.createElement("div"), {textContent: text})));
+    };
+    sessions.showCurrentTask = () => opened.push("current");
+    sessions.snapshot = {id: "north/tasks/a", session: {session_id: "sid-now", agent_kind: "codex", agent_session_id: "conv-now"},
+      history: [{key: "entry-other", provider: "codex", agent_session_id: "conv-a"},
+        {key: "entry-a", provider: "claude", agent_session_id: "conv-a"}]};
+    AT.select("north/tasks/c");
+  });
+  await input.fill("quick");
+  await hit("north/tasks/a").waitFor();
+  await input.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.closest(".at-row")?.dataset.taskId), "north/tasks/a");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement.className), "at-search-hit");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("#history-body .history-search-target-turn"));
+  assert.deepEqual(await page.evaluate(() => opened), ["entry-a"]);
+  assert.equal(await page.evaluate(() => AT.selected), "north/tasks/a");
+  assert.equal(await page.locator("#history-body .history-search-target-turn").textContent(), "The quick fix landed after the rerun");
+  // Back to the default scope: no request, the row line goes away, and closing the search clears everything.
+  await input.focus();
+  await input.press("Alt+ArrowDown");
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  assert.equal(await hit("north/tasks/a").count(), 0);
+  assert.equal(await status.isVisible(), false);
+  await input.press("Escape");
+  assert.equal(await page.locator("#at-request-search").isVisible(), false);
+  await page.evaluate(() => localStorage.setItem("agentoon.request-search.scope", "conversation"));
 }
 
 async function checkStandalone(page) {
@@ -883,6 +1119,10 @@ async function checkLifecycle(page) {
     };
     results.respond = (route, request) => {
       const {id} = request.body;
+      if (route === "tickets/stop-all") {
+        window.stopTarget = id;
+        return {stopped: 2, failed: 0};
+      }
       if (route === "tickets/done-preview") return {id, title: AT.item(id).title, confirmation: "fixture-confirmation",
         targets: id === domain ? [] : [{title: phase.title + " <worker>", role: "code", host: "desktop", task: task + "/coder"}]};
       if (route === "tickets/done") return new Promise((resolve, reject) => {
@@ -902,6 +1142,24 @@ async function checkLifecycle(page) {
   const child = page.locator('.at-row[data-task-id="north/tasks/a/Phase/Open"]');
   await revealChild(parent, phase);
   await revealChild(phase, child, "backlog");
+  // Stop all is offered only for a tree with a running session, names what it stops and asks first.
+  await parent.getByRole("button", {name: /More actions/}).click();
+  assert.equal(await page.locator(".at-task-menu .at-stop-all").count(), 0);
+  await page.evaluate(() => {
+    AT.sidebar.popup.close();
+    AT.items = AT.items.map(item => item.id === "north/tasks/a/Phase" ? {...item, extra: {...item.extra, coordinator: "phase-live"}} : item);
+    const session = AT.app.session;
+    AT.app.session = function (id) { return id === "phase-live" ? {session_id: id, running: true} : session.call(this, id); };
+  });
+  await parent.getByRole("button", {name: /More actions/}).click();
+  await page.locator(".at-task-menu").getByRole("button", {name: /^Stop 1 running…/}).click();
+  const stopDialog = page.locator(".td-modal");
+  await stopDialog.waitFor();
+  assert.match(await stopDialog.textContent(), /Phase/);
+  assert.equal(await page.evaluate(() => window.stopTarget ?? null), null);
+  await stopDialog.getByRole("button", {name: "Stop", exact: true}).click();
+  await page.waitForFunction(() => window.stopTarget === "north/tasks/a");
+  assert.equal(await page.evaluate(() => AT.item(stopTarget).status), "backlog");
   await page.evaluate(() => {
     const original = AT.tickets.markDone.bind(AT.tickets);
     AT.tickets.markDone = id => {
@@ -970,9 +1228,61 @@ async function checkLifecycle(page) {
   assert.deepEqual(await page.evaluate(() => calls.at(-1).body), {id: domain, status: "backlog"});
   await page.evaluate(id => { window.doneAction = AT.tickets.markDone(id); }, domain);
   await modal.waitFor();
-  assert.match(await modal.textContent(), /No owned agents are running/);
+  assert.match(await modal.textContent(), /No running agents will be stopped/);
+  // Nothing would be stopped, so Enter confirms.
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Mark done");
   await modal.getByRole("button", {name: "Cancel"}).click();
   assert.equal(await page.evaluate(() => doneAction), false);
+
+  // A parent takes its open children along (Q6): one dialog names them and the agents to stop;
+  // children are done deepest first, then the parent, whose changed plan is previewed again.
+  const tree = "north/tasks/b";
+  await page.evaluate(tree => {
+    const worker = AT.item(tree + "/worker");
+    AT.items = [...AT.items, {...worker, id: worker.id + "/deep", parent_id: worker.id, title: "Deep child", status: "backlog"}];
+    const open = id => AT.items.filter(item => item.parent_id === id && item.status !== "done");
+    const below = id => open(id).flatMap(child => [...below(child.id), child]);
+    window.treeKids = below(tree).map(item => item.id);
+    window.doneOrder = [];
+    window.treePreviews = 0;
+    let conflicted = false;
+    results.respond = (route, request) => {
+      const {id} = request.body;
+      if (route === "tickets/done-preview") {
+        if (id === tree) treePreviews++;
+        return {id, title: AT.item(id).title, confirmation: "c-" + id,
+          targets: id === tree ? [{title: "Parent agent", role: "task", host: "desktop", task: tree}] : [],
+          children: id === tree ? treeKids.map(child => ({id: child, title: AT.item(child).title})) : []};
+      }
+      if (route === "tickets/done") {
+        if (id === tree && !conflicted) {
+          conflicted = true;
+          throw new Error("POST tickets/done (409): The ticket or stop targets changed.");
+        }
+        doneOrder.push(id);
+        return {ok: true};
+      }
+      throw new Error("Unexpected fixture route " + route);
+    };
+  }, tree);
+  assert.ok((await page.evaluate(() => treeKids.length)) >= 2, "the fixture parent has open children");
+  await page.evaluate(id => { window.doneAction = AT.tickets.markDone(id); }, tree);
+  const parentModal = page.getByRole("dialog", {name: /Mark done:/});
+  await parentModal.waitFor();
+  const kidCount = await page.evaluate(() => treeKids.length);
+  assert.match(await parentModal.textContent(), new RegExp(`Includes ${kidCount} open child requests`));
+  assert.match(await parentModal.textContent(), /Parent agent/);
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel");
+  await parentModal.getByRole("button", {name: "Mark done", exact: true}).click();
+  await page.waitForFunction(() => doneOrder.length === treeKids.length + 1);
+  assert.equal(await page.evaluate(() => doneAction), true);
+  const order = await page.evaluate(() => doneOrder);
+  assert.equal(order.at(-1), tree);
+  assert.equal(await page.evaluate(() => treePreviews), 2);
+  for (const [index, id] of order.entries()) {
+    const parentId = await page.evaluate(id => AT.item(id)?.parent_id, id);
+    if (order.includes(parentId)) assert.ok(order.indexOf(parentId) > index, `${id} is done before ${parentId}`);
+  }
   assert.equal(await page.evaluate(() => typeof AT.tickets.archive), "undefined");
 }
 
@@ -1002,10 +1312,12 @@ async function main() {
     await checkCreateAndStatus(page);
     await checkDrawerChrome(page);
     await checkDescription(page);
+    await checkSearchScope(page);
     assert.ok(await page.evaluate(() => refreshes >= 5));
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 1200);
     await page.reload();
     await installFixture(page, 395);
+    assert.equal(await page.locator("#at-request-search .at-search-scope").getAttribute("aria-label"), "Search scope: Conversations");
     const saved = page.locator('[data-at-ticket-edit="north/tasks/a"]');
     const reloadedGeometry = await saved.evaluate(geometry);
     assert.deepEqual(reloadedGeometry, savedGeometry);

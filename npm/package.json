@@ -1,0 +1,17 @@
+{
+  "name": "agentoon",
+  "version": "0.1.0",
+  "description": "Local desktop for Codex and Claude Code requests, project knowledge and scheduled memory consolidation",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danialfarid/agentoon.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/danialfarid/agentoon#readme",
+  "bin": { "agentoon": "bin/agentoon.js" },
+  "engines": { "node": ">=18" },
+  "os": ["darwin", "linux"],
+  "files": ["bin/agentoon.js"],
+  "publishConfig": { "access": "public" }
+}

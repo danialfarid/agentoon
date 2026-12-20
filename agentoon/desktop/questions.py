@@ -46,20 +46,20 @@ class QuestionInbox:
         self.tasks: dict[Path, list[tuple[Completion, Path]]] = {}
 
     def collect(self) -> None:
+        coordinators: list[Path] = []
         for folder, files in self.project.folders():
             base = self.project.task_base(folder)
             if base is None or base == folder:
                 continue
-            store = QuestionStore(self.project, folder, self.slug, desktop=True)
-            direct = store.path(".termdeck.json")
-            link = store.path(".coordinator.json")
-            turns = store.path(".turns")
             if self.project.archived(folder):
                 continue
             if "task.yaml" in files or "task.md" in files or ".coordinator.json" in files:
-                coordinator, _ = store.coordinator_identity()
-                if coordinator:
-                    self.bindings[coordinator].add(link)
+                coordinators.append(folder)
+            if self.project.record(folder) and not {Question.filename, ".termdeck.json", ".turns"}.intersection(files):
+                continue
+            store = QuestionStore(self.project, folder, self.slug, desktop=True)
+            direct = store.path(".termdeck.json")
+            turns = store.path(".turns")
             links = [direct] if direct.name in files else []
             if turns.is_dir():
                 links.extend(self.project.checked((turn / ".termdeck.json").relative_to(self.project.root))
@@ -78,6 +78,12 @@ class QuestionInbox:
                     completions.append((Completion.model_validate(record["completion"]), path))
             if completions or Question.filename in files:
                 self.tasks[folder] = completions
+        if self.tasks:
+            for folder in coordinators:
+                store = QuestionStore(self.project, folder, self.slug, desktop=True)
+                coordinator, _ = store.coordinator_identity()
+                if coordinator:
+                    self.bindings[coordinator].add(store.path(".coordinator.json"))
 
     def loaded(self, task: Path) -> Question | None:
         with Completion.question_guard(self.project, task):
@@ -230,6 +236,9 @@ class QuestionRoutes:
             questions = await asyncio.to_thread(inbox.questions)
             rows = [inbox.public(store, question, (inbox.project.root, question.number, question.claim) in self.sending)
                     for store, question in questions if question.number is not None]
+            from agentoon.dream_review import DreamReview
+
+            rows.extend(DreamReview(inbox.project).public())
         except (OSError, ValueError, KeyError, TypeError):
             raise HTTPException(409, "Could not read this project's questions.") from None
         return JSONResponse({"questions": rows, "count": len(rows)}, headers={"Cache-Control": "no-store"})
@@ -242,6 +251,14 @@ class QuestionRoutes:
             raise HTTPException(422, f"Enter an answer of 1–{Question.answer_limit} characters for the current question.") from None
         inbox = await self.inbox(request)
         try:
+            if number < 0:
+                from agentoon.dream_review import DreamReview
+
+                reviews = DreamReview(inbox.project)
+                if reviews.number(body.revision) != number:
+                    raise ValueError(QuestionStore.changed)
+                await asyncio.to_thread(reviews.answer, body.revision, answer)
+                return {"status": "delivered"}
             store = await asyncio.to_thread(inbox.find, number)
             with Completion.question_guard(inbox.project, store.task):
                 question = store.current(number, revision=body.revision)

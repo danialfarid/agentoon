@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 from urllib.parse import quote
 
 import uvicorn
@@ -20,7 +22,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError, model_validator
 
 from termdeck import agents
 from termdeck.access_control import DirectAccessMiddleware, DirectAccessPolicy
@@ -57,8 +59,8 @@ from termdeck.settings_store import UiSettingsStore
 from termdeck.state_backup import StateBackupManager
 from termdeck.stats_service import ResourceStatsService
 from termdeck.support_bundle import SupportBundleBuilder
-from termdeck.update_check import UpdateCheckService
-from termdeck.update_install import UpdateInstallService
+from termdeck.update_check import AgentoonUpdateCheckService, UpdateCheckService
+from termdeck.update_install import AgentoonUpdateInstallService, UpdateInstallService
 from termdeck.transcript_service import TranscriptService
 from termdeck.util import TimeUtil
 from termdeck.worktree_service import GitWorktreeService, WorktreeFolderExists, WorktreeMetadata
@@ -75,6 +77,7 @@ class AgentHookRequest(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
+    _fork_from: str | None = PrivateAttr(default=None)
     description: str = ""
     command: str = ""
     cwd: str = ""
@@ -306,6 +309,10 @@ class StateRecoveryRestoreRequest(BaseModel):
 
 class StoredValueRequest(BaseModel):
     value: object
+
+
+class PromptHistoryEntryRequest(BaseModel):
+    text: str
 
 
 class TerminalGroupCreateRequest(BaseModel):
@@ -698,10 +705,23 @@ class TermdeckServer:
         self.state_recovery = self.state_backup.recovery_status()
         self.recovery_mode = bool(self.state_recovery["required"])
         self.access_control = DirectAccessPolicy(TermdeckConfig.ACCESS_TOKEN, TermdeckConfig.READ_ONLY)
-        self.update_check = UpdateCheckService(TermdeckConfig.UPDATE_CHECK_FILE, TermdeckConfig.UPDATE_CHECK_CACHE_SECONDS,
-                                               TermdeckConfig.UPDATE_CHECK_TIMEOUT_SECONDS)
+        if desktop_mode:
+            self.update_check = AgentoonUpdateCheckService(
+                TermdeckConfig.UPDATE_CHECK_FILE.with_name("agentoon-update-check.json"),
+                TermdeckConfig.UPDATE_CHECK_CACHE_SECONDS, TermdeckConfig.UPDATE_CHECK_TIMEOUT_SECONDS)
+            self.update_install = AgentoonUpdateInstallService()
+            self.running_version = self.update_install.running_version()
+        else:
+            from termdeck import __version__
+
+            self.update_check = UpdateCheckService(TermdeckConfig.UPDATE_CHECK_FILE,
+                                                   TermdeckConfig.UPDATE_CHECK_CACHE_SECONDS,
+                                                   TermdeckConfig.UPDATE_CHECK_TIMEOUT_SECONDS)
+            self.update_install = UpdateInstallService()
+            self.running_version = __version__
         self.codex_models = CodexModelCatalog()
-        self.update_install = UpdateInstallService()
+        self.desktop_catalog = None
+        self.desktop_dreamer = None
         self.manager: TerminalSessionManager | None = None
         if not self.recovery_mode:
             self.manager = TerminalSessionManager(self.state_backup, desktop_mode=desktop_mode)
@@ -766,6 +786,13 @@ class TermdeckServer:
             yield
             return
         self.state_backup.create_snapshot("startup", True)
+        catalog_task = asyncio.create_task(self.desktop_catalog.run()) if self.desktop_catalog else None
+        dream_task = None
+        recorder_task = None
+        if hasattr(_app.state, "agentoon_usage") and hasattr(_app.state, "agentoon_conversation"):
+            from agentoon.desktop.recording import ProjectRecorder
+
+            recorder_task = asyncio.create_task(ProjectRecorder(_app).run())
         try:
             self._state_backup_task = asyncio.create_task(self.state_backup.run_periodic_snapshots())
             if not self.desktop_mode:
@@ -775,6 +802,8 @@ class TermdeckServer:
             self.manager.start_background_tasks()
             self.transcripts.start(asyncio.get_running_loop())
             self.history_index.start()
+            if self.desktop_dreamer:
+                dream_task = asyncio.create_task(self.desktop_dreamer.run())
             if not self.desktop_mode:
                 await self.remote_access.start()
                 if UiSettings(**self.settings_store.load()).lan_access_enabled:
@@ -790,7 +819,7 @@ class TermdeckServer:
                 await self._cancel_pending_lan_stop()
                 await self._required_lan_access_manager().stop()
                 await self.remote_access.stop()
-            for background_task in (self._state_backup_task, self._service_log_task):
+            for background_task in (dream_task, recorder_task, catalog_task, self._state_backup_task, self._service_log_task):
                 if background_task is not None:
                     background_task.cancel()
                     try:
@@ -876,6 +905,8 @@ class TermdeckServer:
         app.post(TermdeckConfig.API_SESSION_PROJECT_ROUTE, response_model=None)(self._move_session_to_project)
         app.get(TermdeckConfig.API_SESSION_STATUS_ROUTE, response_model=None)(self._session_status)
         app.get(TermdeckConfig.API_SESSION_CHILDREN_STATUS_ROUTE, response_model=None)(self._session_children_status)
+        app.get(TermdeckConfig.API_SESSION_PROMPT_HISTORY_ROUTE)(self._get_prompt_history)
+        app.post(TermdeckConfig.API_SESSION_PROMPT_HISTORY_ROUTE, status_code=204)(self._record_prompt_history)
         app.get(TermdeckConfig.API_SESSION_DRAFT_HISTORY_ROUTE, response_model=None)(self._draft_history)
         app.get(TermdeckConfig.API_SESSION_DRAFT_VERSION_ROUTE, response_model=None)(self._draft_version)
         app.get(TermdeckConfig.API_SESSION_TASK_STATUS_ROUTE, response_model=None)(self._session_status)
@@ -1037,7 +1068,19 @@ class TermdeckServer:
         if request.fork:
             raise HTTPException(403, "Agentoon desktop sessions cannot be forked.")
 
-    async def _list_closed(self, project: str = "", worktree_id: str = "") -> list[dict[str, object]]:
+    CLOSED_SIDEBAR_FIELDS = (
+        "session_id", "title", "title_user_set", "cli_title", "agent_kind", "agent_session_id",
+        "project", "worktree_id", "group_name", "closed_at_est",
+    )
+
+    def _closed_sidebar_records(self, project: str, worktree_id: str) -> list[dict[str, object]]:
+        return [{field: item[field] for field in self.CLOSED_SIDEBAR_FIELDS if field in item}
+                for item in self.manager.list_closed_sessions(project or None, worktree_id or None)]
+
+    async def _list_closed(self, project: str = "", worktree_id: str = "",
+                           sidebar: bool = False) -> list[dict[str, object]]:
+        if sidebar:
+            return self._closed_sidebar_records(project, worktree_id)
         return list(self.manager.list_closed_sessions(project or None, worktree_id or None))
 
     async def _reopen_closed(self, session_id: str) -> dict[str, object]:
@@ -1077,11 +1120,21 @@ class TermdeckServer:
         return {ApiFields.DELETED: session_id}
 
     async def _get_settings(self) -> dict[str, object]:
-        return UiSettings(**self.settings_store.load()).model_dump()
+        return await asyncio.to_thread(self._load_settings_response)
+
+    @staticmethod
+    def _without_prompt_history(payload: dict[str, object]) -> dict[str, object]:
+        return {key: value for key, value in payload.items() if key != "prompt_history"}
+
+    def _load_settings_response(self) -> dict[str, object]:
+        settings = self._without_prompt_history(self.settings_store.load_shared())
+        return UiSettings(**settings).model_dump(exclude={"prompt_history"})
 
     def _validated_setting_payload(self, setting_name: str, value: object) -> dict[str, object]:
         if setting_name not in UiSettings.model_fields or setting_name == "project_state":
             raise HTTPException(status_code=404, detail=f"unknown setting: {setting_name}")
+        if setting_name == "prompt_history":
+            raise HTTPException(status_code=409, detail="prompt history must use the session prompt-history endpoint")
         current = self.settings_store.load()
         current[setting_name] = value
         try:
@@ -1226,7 +1279,7 @@ class TermdeckServer:
         self.settings_store.save(payload)
         if payload["agent_api_instructions_enabled"] != previous_enabled:
             self._synchronize_agent_api_instruction_setting(payload)
-        return payload
+        return self._without_prompt_history(payload)
 
     async def _replace_settings(self, settings: UiSettings, replace: bool = False) -> dict[str, object]:
         if not replace:
@@ -1239,6 +1292,8 @@ class TermdeckServer:
             raise HTTPException(status_code=422, detail=f"unknown settings: {', '.join(sorted(unknown_fields))}")
         if "project_state" in incoming_settings:
             raise HTTPException(status_code=409, detail="project state must use /api/project-state/<field>")
+        if "prompt_history" in incoming_settings:
+            raise HTTPException(status_code=409, detail="prompt history must use the session prompt-history endpoint")
         current_settings = self.settings_store.load()
         previous_enabled = UiSettings(**current_settings).agent_api_instructions_enabled
         merged_settings = {**current_settings, **incoming_settings}
@@ -1247,7 +1302,7 @@ class TermdeckServer:
         if "agent_api_instructions_enabled" in incoming_settings and \
                 payload["agent_api_instructions_enabled"] != previous_enabled:
             self._synchronize_agent_api_instruction_setting(payload)
-        return payload
+        return self._without_prompt_history(payload)
 
     def _preserve_active_layout_entries(self, incoming_payload: dict[str, object]) -> dict[str, object]:
         current_settings = UiSettings(**self.settings_store.load())
@@ -1259,6 +1314,7 @@ class TermdeckServer:
         # whatever the sending page held: it kept the incoming order and only re-added what it lacked,
         # so a page with an older copy moved terminals back where they had been a moment before.
         incoming_settings.project_state = current_settings.project_state
+        incoming_settings.prompt_history = current_settings.prompt_history
         return incoming_settings.model_dump()
 
     async def _trash_notebook_note(self, request: NotebookTrashRequest) -> dict[str, str]:
@@ -1885,25 +1941,42 @@ class TermdeckServer:
         self.access_control.delete_browser_cookie(response)
         return response
 
-    async def _update_status(self, force: bool = False) -> dict[str, object]:
-        self._require_native_mode("TermDeck updates")
-        from termdeck import __version__
+    def _require_local_desktop_update(self, request: Request) -> None:
+        if not self.desktop_mode:
+            return
+        try:
+            local = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise HTTPException(status_code=403, detail="Agentoon updates require a local desktop connection.")
 
-        status = await self.update_check.status(__version__, force)
-        status["installation"] = UpdateInstallService.installation_plan()
+    async def _update_status(self, request: Request, force: bool = False) -> dict[str, object]:
+        self._require_local_desktop_update(request)
+        status = await self.update_check.status(self.running_version, force)
+        status["installation"] = self.update_install.installation_plan()
+        if self.desktop_mode:
+            status["restarts_desktop"] = self.update_install.managed
         return status
 
-    async def _update_install_status(self) -> dict[str, str | int | None]:
-        self._require_native_mode("TermDeck updates")
+    async def _update_install_status(self, request: Request) -> dict[str, str | int | None]:
+        self._require_local_desktop_update(request)
         return self.update_install.status()
 
     async def _start_update_install(self, request: Request) -> dict[str, str | int | None]:
-        self._require_native_mode("TermDeck updates")
+        self._require_local_desktop_update(request)
         if self.access_control.read_only:
-            raise HTTPException(status_code=403, detail="TermDeck is running in read-only mode")
+            product = "Agentoon" if self.desktop_mode else "TermDeck"
+            raise HTTPException(status_code=403, detail=f"{product} is running in read-only mode")
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             raise HTTPException(status_code=415, detail="Update requests require application/json")
         try:
+            if self.desktop_mode:
+                payload = await request.json()
+                command = payload.get("command") if isinstance(payload, dict) else None
+                if not isinstance(command, str) or not command:
+                    raise ValueError("Confirm the displayed installation command first.")
+                return self.update_install.start(expected_command=command)
             return self.update_install.start()
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
@@ -2479,23 +2552,24 @@ class TermdeckServer:
         self._broadcast_project_state(layout_payload)
         return layout_payload
 
-    def _broadcast_project_state(self, payload: dict[str, object]) -> None:
+    def _broadcast_project_state(self, payload: dict[str, object], include_closed: bool = False) -> None:
         if self.manager is None:
             return
         state = {field: payload[field] for field in ProjectUiState.model_fields}
         project = str(payload[WsMessageFields.PROJECT])
         worktree_id = str(payload[WsMessageFields.WORKTREE_ID])
-        self.manager.broadcast_status_event({WsMessageFields.TYPE: WsMessageFields.PROJECT_STATE,
-                                              WsMessageFields.PROJECT: project,
-                                              WsMessageFields.WORKTREE_ID: worktree_id,
-                                              WsMessageFields.STATE: state,
-                                              WsMessageFields.SESSIONS: payload[WsMessageFields.SESSIONS],
-                                              WsMessageFields.CLOSED_SESSIONS:
-                                                  self.manager.list_closed_sessions(project or None, worktree_id)})
+        event = {WsMessageFields.TYPE: WsMessageFields.PROJECT_STATE,
+                 WsMessageFields.PROJECT: project,
+                 WsMessageFields.WORKTREE_ID: worktree_id,
+                 WsMessageFields.STATE: state,
+                 WsMessageFields.SESSIONS: payload[WsMessageFields.SESSIONS]}
+        if include_closed:
+            event[WsMessageFields.CLOSED_SESSIONS] = self._closed_sidebar_records(project, worktree_id)
+        self.manager.broadcast_status_event(event)
 
     def _broadcast_project_state_snapshot(self, project: str, worktree_id: str) -> None:
         settings = UiSettings(**self.settings_store.load())
-        self._broadcast_project_state(self._terminal_layout_payload(project, settings, worktree_id))
+        self._broadcast_project_state(self._terminal_layout_payload(project, settings, worktree_id), include_closed=True)
 
     def _current_project_session_ids(self, project: str, worktree_id: str) -> list[str]:
         selected_worktree_id = worktree_id or ("root" if project else None)
@@ -2972,6 +3046,31 @@ class TermdeckServer:
             raise HTTPException(status_code=404, detail=f"unknown version for {note_id}: {version_id}")
         return self.notebook_history.get_version(version_id)
 
+    @staticmethod
+    def _prompt_history_from_settings(settings: dict[str, object]) -> dict[str, list[str]]:
+        return cast(dict[str, list[str]], settings.get("prompt_history", {}))
+
+    def _load_prompt_history(self, session_id: str) -> list[str]:
+        return self._prompt_history_from_settings(self.settings_store.load_shared()).get(session_id, [])
+
+    async def _get_prompt_history(self, session_id: str) -> dict[str, list[str]]:
+        if not self.manager.has_session(session_id):
+            raise HTTPException(status_code=404, detail=session_id)
+        return {"prompts": await asyncio.to_thread(self._load_prompt_history, session_id)}
+
+    async def _record_prompt_history(self, session_id: str, request: PromptHistoryEntryRequest) -> Response:
+        if not self.manager.has_session(session_id):
+            raise HTTPException(status_code=404, detail=session_id)
+        prompt = request.text.strip()
+        if prompt:
+            settings = self.settings_store.load()
+            history = self._prompt_history_from_settings(settings)
+            previous = history.get(session_id, [])
+            prompts = [prompt, *(text for text in previous if text != prompt)][:TermdeckConfig.PROMPT_HISTORY_MAX_ENTRIES]
+            if prompts != previous:
+                self.settings_store.save({**settings, "prompt_history": {**history, session_id: prompts}})
+        return Response(status_code=204)
+
     async def _draft_history(self, session_id: str) -> dict[str, object]:
         if not self.manager.has_session(session_id):
             raise HTTPException(status_code=404, detail=session_id)
@@ -3276,6 +3375,7 @@ class TermdeckServer:
                 command, cwd, request.title, project,
                 description=request.description,
                 agent_rename=request.title if not request.session_ref.strip() else None,
+                fork_from=request._fork_from,
                 worktree=worktree,
                 worktree_id=worktree_id,
             )
@@ -3897,22 +3997,25 @@ class TermdeckServer:
     async def _list_agent_models(self, agent_kind: str) -> dict[str, object]:
         """The models an agent takes. Codex publishes a catalog over its app server; anything else is
         asked through its own adapter, and an agent that does not say answers with nothing."""
+        if self.desktop_catalog and agent_kind in self.desktop_catalog.models:
+            return self.desktop_catalog.models[agent_kind]
+        return await self._load_agent_models(agent_kind)
+
+    async def _load_agent_models(self, agent_kind: str) -> dict[str, object]:
         if agent_kind == agents.CodexCli.kind:
-            return await self._list_codex_models()
-        try:
-            agent = agents.agent_cli(agent_kind)
-        except ValueError:
-            raise HTTPException(status_code=404, detail=f"unknown agent: {agent_kind}") from None
+            agent = self.codex_models
+        else:
+            try:
+                agent = agents.agent_cli(agent_kind)
+            except ValueError:
+                raise HTTPException(status_code=404, detail=f"unknown agent: {agent_kind}") from None
         try:
             return {"models": await agent.list_models()}
         except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as catalog_error:
             raise HTTPException(status_code=503, detail=str(catalog_error)) from catalog_error
 
     async def _list_codex_models(self) -> dict[str, object]:
-        try:
-            return {"models": await self.codex_models.list_models()}
-        except (FileNotFoundError, OSError, RuntimeError, TimeoutError) as catalog_error:
-            raise HTTPException(status_code=503, detail=str(catalog_error)) from catalog_error
+        return await self._list_agent_models(agents.CodexCli.kind)
 
     async def _change_session_model(self, session_id: str, request: SessionModelRequest) -> dict[str, object]:
         if not self.manager.has_session(session_id):
@@ -4483,9 +4586,10 @@ class TermdeckServer:
             # was upgraded underneath it: after an upgrade the page itself is the old server's, and
             # only loading it again brings the new one's.
             from termdeck import __version__
+            version = self.running_version if self.desktop_mode else __version__
             await websocket.send_text(json.dumps({WsMessageFields.TYPE: WsMessageFields.SERVER_INSTANCE,
                                                   WsMessageFields.INSTANCE_ID: self.server_instance_id,
-                                                  WsMessageFields.VERSION: __version__}))
+                                                  WsMessageFields.VERSION: version}))
             for status in self.manager.status_snapshot():
                 await websocket.send_text(json.dumps(status))
             while True:
@@ -4573,6 +4677,9 @@ class TermdeckServer:
                 except TimeoutError:
                     # Subscribed to one file, a transcript went quiet for good once its session moved on
                     # to another: nothing said after that appeared, and every prompt stayed unconfirmed.
+                    if session_id not in self.manager._sessions:
+                        await websocket.close(code=1000)
+                        return
                     agent_kind, cwd, agent_session_id = self.manager.session_history_source(session_id)
                     moved_to = await asyncio.to_thread(self.transcripts.source_path, agent_kind, cwd, agent_session_id)
                     if moved_to != path:

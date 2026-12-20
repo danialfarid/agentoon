@@ -1,0 +1,239 @@
+name: Release
+
+# Merging to main, pushing a tag or running CI never publishes anything.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the selected version tag to GitHub, PyPI, npm and Homebrew
+        required: true
+        type: boolean
+        default: false
+      update_tap:
+        description: Push the tested formula to the Homebrew tap using HOMEBREW_TAP_TOKEN
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentoon-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the canonical repository and a stable version tag
+        run: |
+          test "$GITHUB_REPOSITORY" = danialfarid/agentoon
+          test "$GITHUB_REF_TYPE" = tag
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Verify the tagged commit is on main and versions agree
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python packaging/verify_release.py --tag "$GITHUB_REF_NAME" --npm
+
+  build:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  resolve-homebrew:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: python-dist
+          path: dist
+      - name: Resolve all default runtime dependencies to native wheels
+        run: python packaging/homebrew/generate_formula.py resolve dist/*.whl "${{ matrix.arch }}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: homebrew-${{ matrix.arch }}
+          path: ${{ matrix.arch }}.json
+          if-no-files-found: error
+
+  formula:
+    needs: resolve-homebrew
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: python-dist
+          path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: homebrew-*
+          merge-multiple: true
+          path: reports
+      - name: Generate SHA256-pinned formula
+        run: |
+          mkdir formula
+          python packaging/homebrew/generate_formula.py generate --dist dist \
+            --arm reports/arm64.json --intel reports/x86_64.json --output formula/agentoon.rb
+          ruby -c formula/agentoon.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: formula
+          path: formula/agentoon.rb
+          if-no-files-found: error
+
+  github-release:
+    if: inputs.publish
+    needs: formula
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: python-dist
+          path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: npm-dist
+          path: npm-dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: formula
+          path: formula
+      - name: Create a versioned release with the tested artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            mkdir existing-release
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir existing-release
+            (sha256sum dist/* npm-dist/* formula/agentoon.rb | sed -E 's|  .*/|  |' | sort) > expected.sha256
+            (cd existing-release && sha256sum * | sort) > actual.sha256
+            diff -u expected.sha256 actual.sha256
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes dist/* npm-dist/* formula/agentoon.rb
+
+  publish-pypi:
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
+  publish-npm:
+    # The npm launcher installs this exact version from PyPI.
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: npm-dist
+          path: npm
+      - name: Publish the tarball packed from npm/ via OIDC
+        working-directory: npm
+        run: |
+          npm --version
+          version="${GITHUB_REF_NAME#v}"
+          tarball="./agentoon-$version.tgz"
+          registry=https://registry.npmjs.org/
+          if integrity=$(npm view "agentoon@$version" dist.integrity --registry "$registry"); then
+            if [[ -n "$integrity" ]]; then
+              expected=$(node -e 'const fs = require("node:fs"); const crypto = require("node:crypto"); console.log("sha512-" + crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")
+              test "$integrity" = "$expected"
+              exit 0
+            fi
+          fi
+          npm publish "$tarball" --access public --ignore-scripts --registry "$registry"
+
+  test-homebrew:
+    needs: github-release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: formula
+          path: formula
+      - name: Install and test the generated formula before modifying the tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew tap-new --no-git agentoon-ci/local
+          cp formula/agentoon.rb "$(brew --repository agentoon-ci/local)/Formula/agentoon.rb"
+          brew install agentoon-ci/local/agentoon
+          brew test agentoon-ci/local/agentoon
+          agentoon --help
+
+  update-tap:
+    if: inputs.update_tap
+    needs: test-homebrew
+    runs-on: ubuntu-latest
+    environment: homebrew
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: formula
+          path: formula
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: danialfarid/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Update the tap with the tested formula
+        run: |
+          cp formula/agentoon.rb homebrew-tap/Formula/agentoon.rb
+          ruby -c homebrew-tap/Formula/agentoon.rb
+          git -C homebrew-tap config user.name 'github-actions[bot]'
+          git -C homebrew-tap config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C homebrew-tap add Formula/agentoon.rb
+          if git -C homebrew-tap diff --cached --quiet; then exit 0; fi
+          git -C homebrew-tap commit -m "agentoon ${GITHUB_REF_NAME#v}"
+          git -C homebrew-tap push

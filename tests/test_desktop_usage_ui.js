@@ -177,7 +177,7 @@ class InsightsFixture {
     const styles = ["style.css", "at_core.css", "at_tickets.css", "at_usage.css", "at_questions.css"].map(read);
     await this.page.addStyleTag({content: styles.join("\n") + icons});
     await this.page.addScriptTag({content: read("at_usage.js")});
-    await this.usage.getByText(this.mobile ? "1.5K · 45.1%" : "1.5K task tokens · 45.1% cache",
+    await this.usage.getByText(this.mobile ? "1.5K · 45.1%" : "1.5K request tokens · 45.1% cache",
                                {exact: true}).waitFor();
   }
 
@@ -308,13 +308,13 @@ class InsightsFixture {
       byId("terminal-age").classList.remove("hidden");
       selectTask("north/tasks/wide-usage");
     }, this.mobile);
-    const label = "Task usage details: 480,000,000 observed tokens; cache hit rate 95%; partial coverage.";
+    const label = "Request usage details: 480,000,000 observed tokens; cache hit rate 95%; partial coverage.";
     const button = this.page.getByRole("button", {name: label, exact: true});
     await button.waitFor();
     assert.equal(await button.getAttribute("title"), label);
     const wide = this.mobile ? null : await this.fitLayout();
     if (wide) {
-      assert.equal(wide.label, "480M task tokens · 95% cache");
+      assert.equal(wide.label, "480M request tokens · 95% cache");
       assert.equal(wide.gap, "9px");
       assert.equal(wide.width, wide.scroll);
       await this.page.evaluate(() => {
@@ -341,7 +341,7 @@ class InsightsFixture {
     await button.focus();
     await this.page.keyboard.press("Enter");
     await this.dialog.getByText("480,000,000", {exact: true}).first().waitFor();
-    await this.dialog.getByLabel("Include all descendants").check();
+    await this.dialog.getByLabel("Include all child requests").check();
     await this.dialog.getByText("500,000,000", {exact: true}).first().waitFor();
     await this.page.keyboard.press("Escape");
     await this.dialog.waitFor({state: "hidden"});
@@ -406,28 +406,34 @@ class InsightsFixture {
     assert.equal(await this.conversation.getByRole("listitem").count(), 40);
     assert.equal(await this.conversation.locator("img").count(), 0);
     assert.match(await this.conversation.textContent(), /<img src=x/);
+    assert.equal(await this.page.evaluate(() => window.injected ?? false), false);
     assert.equal(await this.conversation.locator("time").first().getAttribute("datetime"), "2026-01-01T00:00:00+00:00");
     assert.deepEqual(await this.conversation.evaluate(node => {
-      const bar = document.getElementById("bottombar").getBoundingClientRect();
+      // The conversation covers the transcript and ends above the prompt, which stays usable (Q3).
+      const composer = originals["history-composer"].getBoundingClientRect();
       const rect = node.getBoundingClientRect(), main = originals.main.getBoundingClientRect();
       const style = getComputedStyle(node), nativePart = getComputedStyle(originals["history-area"]);
+      originals["history-body"].focus();
+      const bodyFocused = document.activeElement === originals["history-body"];
       originals["history-prompt"].focus();
       return {
-        fit: rect.top === main.top && rect.width === main.width && Math.abs(rect.bottom - bar.top) < 1,
+        fit: rect.top === main.top && rect.width === main.width && Math.abs(rect.bottom - composer.top) < 1,
         theme: style.backgroundColor === nativePart.backgroundColor && style.color === nativePart.color,
         padding: parseInt(style.paddingTop, 10),
-        focusProtected: document.activeElement === node,
+        transcriptProtected: !bodyFocused,
+        promptUsable: document.activeElement === originals["history-prompt"],
         pointerProtected: node.contains(document.elementFromPoint(rect.left + 30, rect.bottom - 20)),
         scrollable: node.scrollHeight > node.clientHeight,
-        covered: ["history-area", "terminal-area", "already-inert"].every(id => originals[id].inert),
+        covered: ["history-body", "terminal-area", "already-inert"].every(id => originals[id].inert) &&
+          !originals["history-composer"].inert && !originals["history-area"].inert,
       };
-    }), {fit: true, theme: true, padding: this.mobile ? 56 : 10, focusProtected: true, pointerProtected: true,
-         scrollable: true, covered: true});
+    }), {fit: true, theme: true, padding: this.mobile ? 56 : 10, transcriptProtected: true, promptUsable: true,
+         pointerProtected: true, scrollable: true, covered: true});
     await this.page.keyboard.press("Tab");
     assert.equal(await draft.evaluate(node => node === document.activeElement), false);
     await this.native.evaluate(node => { node.closest("#bottombar").style.minHeight = "48px"; });
     await this.page.waitForFunction(() => Math.abs(document.getElementById("at-conversation").getBoundingClientRect().bottom -
-      document.getElementById("bottombar").getBoundingClientRect().top) < 1);
+      document.getElementById("history-composer").getBoundingClientRect().top) < 1);
     await this.native.evaluate(node => { node.closest("#bottombar").style.minHeight = ""; });
     await this.conversation.focus();
     await this.conversation.evaluate(node => {
@@ -574,7 +580,7 @@ class InsightsFixture {
       window.delay = null;
       return old.request.signal.aborted;
     }), true);
-    await this.usage.getByText(this.mobile ? "4K · 45.1%" : "4K task tokens · 45.1% cache",
+    await this.usage.getByText(this.mobile ? "4K · 45.1%" : "4K request tokens · 45.1% cache",
                                {exact: true}).waitFor();
     await this.toggle.click();
     await this.conversation.waitFor();
@@ -591,20 +597,20 @@ class InsightsFixture {
   async checkDetailsAndRemount() {
     await this.usage.focus();
     await this.page.keyboard.press("Enter");
-    await this.dialog.getByRole("heading", {name: "Task usage"}).waitFor();
+    await this.dialog.getByRole("heading", {name: "Request usage"}).waitFor();
     await this.dialog.getByText("codex · north/tasks/a", {exact: true}).waitFor();
-    assert.match(await this.dialog.textContent(), /Some usage is not counted · 1\/2 threads measured.*terminal record could not be verified/);
+    assert.match(await this.dialog.textContent(), /Some usage is not counted · 1\/2 threads measured.*session record could not be verified/);
     assert.match(await this.dialog.textContent(), /45.1% · 2\/3 events observed/);
-    await this.dialog.getByLabel("Include all descendants").check();
+    await this.dialog.getByLabel("Include all child requests").check();
     await this.dialog.getByText("2,100", {exact: true}).first().waitFor();
     assert.equal(await this.page.evaluate(() => requests.at(-1).descendants), "true");
     await this.page.keyboard.press("Escape");
     await this.dialog.waitFor({state: "hidden"});
     assert.equal(await this.usage.evaluate(node => node === document.activeElement), true);
     await this.page.evaluate(() => selectTask("north/tasks/zero"));
-    await this.usage.getByText(this.mobile ? "0 · 0%" : "0 task tokens · 0% cache", {exact: true}).waitFor();
+    await this.usage.getByText(this.mobile ? "0 · 0%" : "0 request tokens · 0% cache", {exact: true}).waitFor();
     assert.equal(await this.usage.getAttribute("aria-label"),
-                 "Task usage details: 0 observed tokens; cache hit rate 0%; partial coverage.");
+                 "Request usage details: 0 observed tokens; cache hit rate 0%; partial coverage.");
 
     if (this.mobile) {
       await this.page.evaluate(() => document.body.classList.remove("mobile-sidebar-collapsed"));
@@ -613,7 +619,7 @@ class InsightsFixture {
     await this.page.keyboard.press("Enter");
     await this.dialog.getByRole("heading", {name: "Project insights"}).waitFor();
     await this.dialog.getByText("In progress: 2").waitFor();
-    await this.dialog.getByText("code: 4").waitFor();
+    await this.dialog.getByText("Coder: 4").waitFor();
     await this.dialog.getByText("codex · sandbox", {exact: true}).waitFor();
     assert.deepEqual(await this.page.evaluate(() => requests.filter(request => request.type === "insights")
       .map(({project, task, descendants}) => [project, task || null, descendants || null])),

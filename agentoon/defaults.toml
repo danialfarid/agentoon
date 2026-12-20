@@ -6,7 +6,7 @@ max_children = 4
 
 [prompt]
 codex_shared_cache = true
-exclude = ["git_status", "command_history", "skills", "delegation", "coordinator_tools"]
+exclude = ["git_status", "command_history", "delegation", "coordinator_tools"]
 
 [memory]
 compact_after_chars = 20000
@@ -20,6 +20,10 @@ max_hours = 24
 daily_at = "03:00"
 model = "codex:gpt-6-luna"
 effort = "medium"
+
+[dream]
+model = "codex:gpt-6.3-astra"
+effort = "high"
 
 [tools]
 debugger = ["node", "~/.local/share/agent-debugger/node_modules/@debugmcp/mcp-debugger/dist/cli", "stdio", "--log-level", "warn"]

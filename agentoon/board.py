@@ -16,7 +16,7 @@ from pydantic import Field
 from agentoon.activity import Activity
 from agentoon.code_tools import CodeTools
 from agentoon.completion import Completion
-from agentoon.config import CONFIG, DESCRIPTION_LIMIT, Schema, Scope, Text
+from agentoon.config import CONFIG, Config, DESCRIPTION_LIMIT, RequestPermission, Schema, Scope, Text
 from agentoon.deck import Deck
 from agentoon.digestion import Digester
 from agentoon.coordinator import Coordinator
@@ -26,10 +26,11 @@ from agentoon.planner_tasks import PlannerTasks
 from agentoon.project_map import ProjectMap
 from agentoon.task_description import DESCRIPTION, TICKET, CalendarDate, Size, TaskDescription
 from agentoon.work_tools import Question, WorkTools
-from agentoon.workspace import GOAL, REQUESTER, REQUESTS, TASK_NAME, Workspace
+from agentoon.workspace import GOAL, KNOWLEDGE, LEGACY_NAMES, REQUESTER, REQUESTS, TASK_NAME, Workspace
 
 
 class BoardAction(Schema):
+    permission: RequestPermission | None = None
     action: Literal["create", "estimate", "start", "answer"]
     name: Text
     owner: Text = "."
@@ -87,7 +88,7 @@ class Board:
                 continue
             try:
                 root = roots[0].resolve(strict=True)
-                config = root / CONFIG
+                config = Config.path(root)
                 if config.is_symlink() or not config.is_file():
                     continue
                 Workspace(root, termdeck_port=self.deck.port)
@@ -193,25 +194,29 @@ class Board:
             item.extra["is_live"] = False
             try:
                 folder = self.project.task(item.id)
-                question = self.project.checked((folder / Question.filename).relative_to(self.project.root))
-                progress = self.project.checked((folder / ".progress").relative_to(self.project.root))
-                waiting = item.status == "blocked"
-                if question.exists():
-                    pending = Question.load(self.project, folder)
-                    waiting = waiting or bool(pending and pending.blocking and not pending.answer)
-                if progress.is_file():
-                    waiting = waiting or bool(Activity.waiting.fullmatch(self.project.read(progress).strip()))
-                processing = live and state.get("processing") is True and state.get("needs_attention") is False and not waiting
+                processing = (live and state.get("processing") is True and state.get("needs_attention") is False
+                              and item.status != "blocked")
+                runtime = self.project.runtime(folder, create=processing)
+                if processing:
+                    question = self.project.checked((runtime / Question.filename).relative_to(self.project.root))
+                    progress = self.project.checked((folder / ".progress").relative_to(self.project.root))
+                    if question.exists():
+                        pending = Question.load(self.project, folder)
+                        processing = not (pending and pending.blocking and not pending.answer)
+                    if progress.is_file() and Activity.waiting.fullmatch(self.project.read(progress).strip()):
+                        processing = False
                 item.extra["is_live"] = processing
-                item.extra["active_seconds"] = Activity(folder).observe(session if processing else "",
+                item.extra["active_seconds"] = Activity(runtime).observe(session if processing else "",
                                                                        state.get("processing_since"), now)
             except (OSError, ValueError, UnicodeError):
                 item.extra["active_seconds"] = None
 
     def domains(self) -> list[str]:
-        domains = [str(folder.relative_to(self.project.root)) for folder, _ in self.project.folders()
-                   if folder != self.project.root and folder.resolve() == folder and not self.project.task_base(folder)
-                   and self.project.domain_marker(folder)]
+        markers = {CONFIG, KNOWLEDGE, LEGACY_NAMES[KNOWLEDGE]}
+        domains = [str(folder.relative_to(self.project.root))
+                   for folder, files in self.project.folders(include_requests=False)
+                   if folder != self.project.root and markers.intersection(files) and not self.project.task_base(folder)
+                   and folder.resolve() == folder and self.project.domain_marker(folder)]
         for sibling in self.project.config.tools.sibling_sources:
             try:
                 self.project.source_root("@" + sibling)
@@ -257,7 +262,7 @@ class Board:
             from agentoon.model_catalog import latest_by_family
 
             folder = self.project.task(name)
-            scope = self.project.task_scope(folder) if (folder / "agentoon.toml").is_file() else Scope()
+            scope = self.project.task_scope(folder) if self.project.record(folder) or (folder / CONFIG).is_file() else Scope()
             agents = self.project.task_settings(folder, scope)[2]
             models = {model: efforts for model, efforts in models.items()
                       if self.project.config.fresh_allowed(model, agents, directory["available"])}
@@ -314,6 +319,8 @@ class Board:
     @staticmethod
     def task_kind(project: Workspace, folder: Path) -> tuple[str, bool]:
         project.checked(folder.relative_to(project.root))
+        if row := project.record(folder):
+            return row.scope.kind or "task", False
         if not folder.is_dir():
             raise ValueError("Unknown task")
         for name in (GOAL, TICKET, CONFIG):
@@ -375,9 +382,10 @@ class Board:
                   if key in action.model_fields_set}
         plan = TaskDescription.model_validate({"status": action.status, **fields})
         packages = [action.owner] if action.owner != "." and (action.parent or action.owner.startswith("@")) else None
-        self.project.create_scope(folder, Scope(kind="task", packages=packages, description=action.description),
-                                  action.goal, plan=plan, manual_board_task=True)
-        if action.parent:
+        self.project.create_scope(folder, Scope(kind="task", packages=packages, description=action.description,
+                                                permission=action.permission),
+                                  action.goal, plan=plan, manual_board_task=True, requester=action.parent or None)
+        if action.parent and not self.project.store:
             self.project.save(folder / REQUESTER, action.parent)
         return folder
 
@@ -388,7 +396,7 @@ class Board:
         if (ProjectMap.running(folder) or ProjectMap.archiving(self.project.top_task(folder))
                 or (folder / Question.filename).exists()):
             raise ValueError("This task has active work or a pending question")
-        local = self.project.task_scope(folder) if (folder / "agentoon.toml").is_file() else Scope()
+        local = self.project.task_scope(folder) if self.project.record(folder) or (folder / CONFIG).is_file() else Scope()
         scope = local.model_copy(update={"kind": "task" if desc_only else local.kind,
                                          "model": action.model, "effort": action.effort})
         assignment = await asyncio.to_thread(self.project.validate_choice, folder, scope)

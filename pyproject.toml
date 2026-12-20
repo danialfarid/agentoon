@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Run task trees with scoped package memory through Codex, Claude Code or TermDeck"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "aiohttp>=3.12,<4", "lizard>=1.26.1,<2", "mcp>=2.3,<3", "psutil>=7,<8",

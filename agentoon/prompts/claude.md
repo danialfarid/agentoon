@@ -1,1 +1,1 @@
-Use the available tools to check current evidence. Prefer dedicated tools for file operations. Run independent lookups together. Check results before relying on them. Report the result, checks and blockers concisely.
+Use tools within your assigned role.

@@ -2,6 +2,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from agentoon.config import DESCRIPTION_LIMIT
+
 SCOPE_LIMIT = 40
 TITLE_LIMIT = 96
 CHILD_TITLE_LIMIT = 28
@@ -13,6 +15,19 @@ class TaskLabel:
     scope: str
     purpose: str
     role: str = ""
+
+    @staticmethod
+    def request_title(message: str) -> str:
+        text = " ".join(message.split())
+        subject = re.sub(r"^read[ -]only\b[ ,:;/.-]*", "", text, flags=re.IGNORECASE)
+        if subject != text:
+            subject = re.sub(r"^(?:plan(?:ning)?|source inspection)(?: only)?[ ,;.]*", "", subject, flags=re.IGNORECASE)
+            subject = re.sub(r"^\(?no (?:writes?|changes|parsing|edits|imports|filing)\b[^.]*\.\s*", "", subject, flags=re.IGNORECASE)
+            subject = subject[:1].upper() + subject[1:]
+        title = subject or text
+        if len(title) > DESCRIPTION_LIMIT:
+            title = title[:DESCRIPTION_LIMIT - 1].rsplit(" ", 1)[0].rstrip(" ,:;") + "…"
+        return title
 
     @staticmethod
     def display_package(name: str) -> str:
@@ -59,8 +74,8 @@ class TaskLabel:
         return f"{self.role} · {self.scope} · {self.purpose}" if self.role else self.purpose
 
     def launch_title(self, kind: str) -> str:
-        prefix = {"task": "t.", "domain": "d.", "code": "c.", "reader": "r.", "ops": "o."}.get(kind, "t.")
-        action = re.sub(r"^(?:[tdcro]\.\s*)+", "", self.purpose, flags=re.IGNORECASE).strip()
+        prefix = {"task": "t.", "domain": "d.", "code": "c.", "reader": "r.", "ops": "o.", "ux": "u.", "browser": "b."}.get(kind, "t.")
+        action = re.sub(r"^(?:[tdcroub]\.\s*)+", "", self.purpose, flags=re.IGNORECASE).strip()
         title = f"{prefix} {action}"
         if len(title) <= CHILD_TITLE_LIMIT:
             return title

@@ -1,1 +1,1 @@
-Use Agentoon MCP `remember` for concise decisions, changes of direction or non-obvious lessons that will help with future requests.
+If answers or completed work reveal decisions, rejected approaches or lessons useful for future work and unclear from the code, record them briefly through Agentoon MCP `remember`.

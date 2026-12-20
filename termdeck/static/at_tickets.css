@@ -102,7 +102,7 @@
   display: grid;
   justify-items: center;
   gap: 6px;
-  font: 700 12px/1.2 Menlo, monospace;
+  font: 700 calc(var(--system-font-size) - 1px)/1.2 Menlo, monospace;
 }
 .at-estimate-glass[data-field="priority_level"] { --at-glass-color: var(--term-yellow); }
 .at-estimate-glass[data-field="impact"] { --at-glass-color: var(--green); }
@@ -110,8 +110,8 @@
 .at-estimate-badge {
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: max(20px, 1.5em);
+  height: max(20px, 1.5em);
   border-radius: 5px;
   color: var(--at-glass-color);
   background: color-mix(in srgb, var(--at-glass-color) 18%, var(--panel));
@@ -189,6 +189,41 @@
 }
 .at-ticket-error { color: var(--red); overflow-wrap: anywhere; }
 .at-ticket-error:empty { display: none; }
+.at-ticket-notice {
+  position: fixed;
+  right: 10px;
+  bottom: calc(max(68px, var(--bottom-font-size, 14px) + 50px) + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: max-content;
+  max-width: min(32rem, calc(100% - 20px));
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--text);
+  box-shadow: 0 5px 20px #0004;
+  font: var(--system-font-size)/1.4 var(--font-sans, system-ui);
+}
+.at-ticket-notice .at-ticket-error {
+  min-width: 0;
+  max-height: min(12rem, 30dvh);
+  overflow: auto;
+  white-space: pre-line;
+  color: inherit;
+}
+.at-ticket-notice button {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  font-size: 18px;
+  line-height: 1.1;
+  cursor: pointer;
+}
+.at-ticket-notice button:hover { color: var(--text); }
 #main > #session-description-drawer.at-task-description {
   --at-description-room: max(0px, calc(100% - var(--at-description-bottom, 29px) - 5px));
   bottom: var(--at-description-bottom, 29px);
@@ -251,3 +286,29 @@
 .at-done-dialog button { cursor: pointer; }
 .at-done-dialog button.at-done-confirm { border-color: var(--active-border); background: var(--active-bg); }
 .at-done-dialog :focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+/* Create form: where the request goes, the keys, and a select that matches the other fields. */
+.at-ticket-place { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; color: var(--dim); }
+.at-ticket-chip {
+  max-width: 100%; padding: 1px 7px; border: 1px solid var(--active-border); border-radius: 10px;
+  background: var(--active-bg); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.at-ticket-hint { margin-inline-end: auto; color: var(--dim); font-size: calc(var(--system-font-size) - 1px); }
+.at-ticket-form select.at-ticket-select {
+  min-width: 0; min-height: 28px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--panel2); color: var(--text); font: inherit; color-scheme: dark light;
+}
+.at-ticket-form select.at-ticket-select:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.at-done-children { color: var(--dim); }
+/* One-step create: the prompt footer's agent settings inside the form. */
+.at-ticket-launch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; color: var(--dim); }
+[data-agentoon-desktop] .at-ticket-launch .at-launch-picker { justify-content: start; padding: 0; font: inherit; }
+[data-agentoon-desktop] .at-ticket-launch .at-launch-picker select {
+  min-height: 28px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--panel2); color: var(--text); color-scheme: dark light;
+}
+.at-ticket-actions button[hidden] { display: none; }
+/* With three buttons the key hint takes its own line, so no button label wraps. */
+.at-ticket-create:has(.at-ticket-launch) .at-ticket-actions { flex-wrap: wrap; }
+.at-ticket-create:has(.at-ticket-launch) .at-ticket-hint { flex: 1 0 100%; text-align: end; }
+.at-ticket-actions button { white-space: nowrap; }

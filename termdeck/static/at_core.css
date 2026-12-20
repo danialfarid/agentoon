@@ -1,5 +1,5 @@
 [data-agentoon-desktop] :is(#header-add-terminal, #header-add-group, #header-import-session, #new-session-btn,
-                          #modal-backdrop, #update-notice, #settings-version-row, #remote-signin-notice,
+                          #modal-backdrop, #remote-signin-notice,
                           .remote-access-settings-row, .lan-access-settings-row, #initial-loading-login,
                           #initial-loading-restart, #initial-loading-recovery-description) {
   display: none !important;
@@ -18,13 +18,52 @@
   min-width: 0;
 }
 
-#project-header-row #at-insights {
+[data-agentoon-desktop] #bottombar-stats { display: none; }
+[data-agentoon-desktop] .stats-maintenance-readout {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim);
+  font-size: var(--system-font-size);
+  display: grid;
+  gap: 5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.stats-maintenance-caption { font-size: .85em; }
+.stats-maintenance-metrics { display: grid; gap: 3px; }
+.stats-maintenance-metrics .stat-metric { gap: 6px; }
+.stats-maintenance-metrics .stat-metric > :last-child {
+  margin-inline-start: auto;
+  font-family: Menlo, monospace;
+  color: var(--text);
+}
+.stats-maintenance-spark {
+  display: block;
+  width: 100%;
+  height: 44px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.stats-maintenance-legend { display: flex; justify-content: flex-end; gap: 10px; font-size: .85em; }
+.stats-maintenance-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 1px;
+  margin-inline-end: 4px;
+  vertical-align: middle;
+  background: var(--dim);
+}
+.stats-maintenance-legend span:first-child::before { background: var(--accent); }
+
+#at-request-controls #at-insights {
   display: inline-flex;
   align-items: center;
   flex: none;
 }
 
-#project-header-row #at-insights button {
+#at-request-controls #at-insights button {
   padding: 4px 6px;
   font-size: var(--system-font-size);
   background: none;
@@ -32,14 +71,10 @@
   border-color: transparent;
 }
 
-#project-header-row #at-insights button:is(:hover, :focus-visible, [aria-expanded=true]) {
+#at-request-controls #at-insights button:is(:hover, :focus-visible, [aria-expanded=true]) {
   color: var(--accent);
   background: var(--active-bg);
   border-color: var(--active-border);
-}
-
-#at-sidebar .at-ticket-metadata {
-  font-size: max(12px, calc(var(--at-text-size, 15px) * .9));
 }
 
 [data-agentoon-desktop] .at-session-notice:not([hidden]) {
@@ -47,14 +82,14 @@
   padding: .65em 1em;
   border-inline-start: 2px solid var(--accent);
   color: var(--text);
-  font-size: var(--at-text-size);
+  font-size: var(--system-font-size);
   background: var(--panel);
 }
 
 [data-agentoon-desktop] .at-launch-picker {
   gap: .5rem;
   padding: 0 0 .5rem;
-  font-size: 14px;
+  font-size: var(--ui-font-size);
 }
 
 [data-agentoon-desktop] .at-launch-picker :is(button,select),
@@ -80,7 +115,7 @@
 [data-agentoon-desktop] #at-questions-dialog {
   margin: auto;
   padding: 1.4rem;
-  font: var(--at-text-size,15px)/1.5 system-ui,sans-serif;
+  font: var(--system-font-size)/1.5 system-ui,sans-serif;
   box-shadow: 0 12px 48px #0006;
 }
 
@@ -90,3 +125,54 @@
 #at-questions-dialog fieldset input { accent-color: var(--accent); }
 #at-questions-dialog button:disabled { cursor: default; opacity: .45; }
 #at-questions-dialog .at-question-actions { gap: .5em; }
+
+/* One look for Agentoon's own dialogs, matching TermDeck's (dialogs.js .td-modal): sans body, Menlo title and buttons. */
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) {
+  margin: min(16vh, 150px) auto auto;
+  max-height: calc(100dvh - min(16vh, 150px) - 24px);
+  padding: 15px;
+  border: 1px solid var(--active-border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 18px 55px #0009;
+  font: var(--system-font-size)/1.45 -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog)::backdrop {
+  background: color-mix(in srgb, #000 50%, transparent);
+  backdrop-filter: blur(2px);
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) :is(h2, .modal-title) {
+  margin: 0 0 6px;
+  color: var(--text);
+  font: 700 calc(var(--system-font-size) + 2px)/1.3 Menlo, monospace;
+  letter-spacing: 0;
+  text-transform: none;
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) :is(.at-ticket-actions, .at-usage-actions, .modal-actions) button {
+  min-width: 78px;
+  min-height: 29px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel2);
+  color: var(--text);
+  font: var(--system-font-size)/1.2 Menlo, monospace;
+  cursor: pointer;
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) :is(.at-ticket-actions, .at-usage-actions, .modal-actions) button:hover:enabled {
+  border-color: var(--active-border);
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) :is(.at-done-confirm, .modal-primary) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #06232b;
+}
+html[data-agentoon-desktop] dialog:is(.at-dialog, #at-questions-dialog, .at-done-dialog, .at-usage-dialog) :focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+/* Confirmations list what they act on, one per line. */
+html[data-agentoon-desktop] .td-modal-message { white-space: pre-line; }
+/* TermDeck's "no terminals — press + to open one"; the request list has its own empty text. */
+html[data-agentoon-desktop] #empty-state { display: none !important; }

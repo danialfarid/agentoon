@@ -3927,6 +3927,7 @@ Object.assign(TermdeckApp.prototype, {
     try {
       const res = await fetch("/api/settings");
       const incoming = await res.json();
+      delete incoming.prompt_history;
       const legacyTerminalIconsEnabled = incoming.show_terminal_icons === true;
       const storedTerminalIconAgents = incoming.terminal_icon_agents && typeof incoming.terminal_icon_agents === "object"
         ? incoming.terminal_icon_agents : {};

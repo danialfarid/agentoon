@@ -16,7 +16,7 @@ from agentoon.activity import Activity
 from agentoon.deck import Deck
 from agentoon.desktop.sessions import Binding, Bindings as SessionBindings, Generation, Ticket
 from agentoon.desktop.settings import SettingsStore, project_settings_dir
-from agentoon.desktop.usage import CodexUsage, NativeUsage, Thread, install
+from agentoon.desktop.usage import CodexUsage, NativeUsage, Thread, UsageReset, install
 from agentoon.progress import Progress
 from agentoon.task_description import TaskDescription
 from agentoon.work_tools import WorkTools
@@ -443,8 +443,18 @@ class DesktopUsageTest(unittest.TestCase):
         self.assertEqual(insights["usage"], {key: value for key, value in inclusive.items()
                                              if key not in {"project", "task", "descendants"}})
         self.assertEqual(insights["tickets"], {"backlog": 1, "in_progress": 1, "done": 0, "blocked": 0})
-        self.assertEqual(insights["managed_runs"], {"code": 1, "domain": 1, "ops": 0, "reader": 1})
+        self.assertEqual(insights["managed_runs"], {"browser": 0, "code": 1, "domain": 1, "ops": 0, "reader": 1, "ux": 0})
         self.assertNotIn("do-not-count", str(insights))
+        for row in [*inclusive["models"], *insights["usage"]["models"]]:
+            self.assertIn("cost_usd", row, "the tree and Insights show estimated USD per model, as request usage does")
+            self.assertTrue(row["cost_usd"] is None or row["cost_usd"] >= 0)
+
+    def test_reset_subtracts_estimated_cost_and_never_guesses_from_an_old_baseline(self) -> None:
+        row = {"provider": "codex", "model": "m", "cost_usd": 3.5, "events": 4, "cache_events": 0, "observed_events": {}}
+        self.assertEqual(UsageReset.minus(row, {**row, "cost_usd": 1.25, "events": 1})["cost_usd"], 2.25)
+        self.assertIsNone(UsageReset.minus(row, {"provider": "codex", "model": "m", "events": 1})["cost_usd"])
+        self.assertIsNone(UsageReset.minus({**row, "cost_usd": None}, {**row, "cost_usd": 1.0})["cost_usd"])
+        self.assertNotIn("cost_usd", UsageReset.minus({"role": "code", "events": 2, "cache_events": 0}, {"role": "code", "events": 1}))
 
     def test_reset_counts_only_usage_after_the_reset(self) -> None:
         parent = self.seed("parent")

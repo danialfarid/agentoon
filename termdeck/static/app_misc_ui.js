@@ -6,25 +6,28 @@ Object.assign(TermdeckApp.prototype, {
 
   async checkForUpdates(force = false) {
     const notice = this.$("update-notice");
+    const product = this.agentoonDesktop ? "Agentoon" : "TermDeck";
+    const dismissKey = this.agentoonDesktop ? "agentoon.dismissed-update-version" : "termdeck.dismissed-update-version";
     try {
       const response = await fetch(`/api/update/status${force ? "?force=true" : ""}`);
       if (!response.ok) throw new Error(`Update check failed (${response.status})`);
       const update = await response.json();
       this.runningVersion = String(update.current_version || "");
       const versionLabel = this.$("settings-version");
-      if (versionLabel) versionLabel.textContent = `TermDeck ${this.runningVersion}`;
+      if (versionLabel) versionLabel.textContent = `${product} ${this.runningVersion}`;
       const latestVersion = String(update.latest_version || "");
-      const dismissed = localStorage.getItem("termdeck.dismissed-update-version");
+      const dismissed = localStorage.getItem(dismissKey);
       if (!update.update_available || (!force && dismissed === latestVersion)) {
         notice.classList.add("hidden");
         return update;
       }
       const link = this.$("update-notice-link");
-      link.href = String(update.release_url || "https://github.com/danialfarid/termdeck/releases");
-      link.textContent = `TermDeck ${latestVersion} is available`;
+      link.href = String(update.release_url || `https://github.com/danialfarid/${product.toLowerCase()}/releases`);
+      link.textContent = `${product} ${latestVersion} is available`;
       const installation = update.installation;
       const canInstall = !!installation?.command && !this.readOnlyMode;
       this.updateInstallSupported = canInstall;
+      this.updateRestartsDesktop = !!update.restarts_desktop;
       this.updateInstallTargetVersion = latestVersion;
       this.updateInstallStartingVersion = this.runningVersion;
       link.title = canInstall ? `Installed ${update.current_version} · Click to update with ${installation.method}`
@@ -34,14 +37,23 @@ Object.assign(TermdeckApp.prototype, {
         const panel = this.$("update-install-panel");
         panel.classList.toggle("hidden");
         if (panel.classList.contains("hidden")) return;
-        this.$("update-install-method").textContent = `Installed ${update.current_version} · ${installation?.method || "Manual update"} · Runs on the TermDeck server`;
+        this.$("update-install-method").textContent = `Installed ${update.current_version} · ${installation?.method || "Manual update"} · Runs on the ${product} server`;
         this.$("update-install-command").textContent = installation?.command || installation?.reason || "See the release installation instructions.";
-        this.$("update-install-run").disabled = !canInstall;
+        if (this.agentoonDesktop) {
+          panel.setAttribute("aria-label", "Install Agentoon update");
+          this.$("update-install-safety").textContent = canInstall
+            ? this.updateRestartsDesktop ? "The desktop service will restart automatically after installation." : "Relaunch the desktop after installation."
+            : this.readOnlyMode ? "Updates are disabled in read-only mode." : "";
+          const release = this.$("update-install-release");
+          release.href = link.href;
+          release.hidden = false;
+        }
+        this.$("update-install-run").disabled = !canInstall || (this.agentoonDesktop && this.updateInstallPending);
         this.$("update-install-run").onclick = () => this.installAvailableUpdate();
         void this.monitorUpdateInstall();
       };
       this.$("update-notice-close").onclick = () => {
-        localStorage.setItem("termdeck.dismissed-update-version", latestVersion);
+        localStorage.setItem(dismissKey, latestVersion);
         notice.classList.add("hidden");
       };
       notice.classList.remove("hidden");
@@ -116,10 +128,22 @@ Object.assign(TermdeckApp.prototype, {
   async installAvailableUpdate() {
     if (this.updateInstallPending || this.readOnlyMode) return;
     this.updateInstallPending = true;
-    this.$("update-install-run").disabled = true;
-    this.$("update-install-state").textContent = "Starting…";
+    const button = this.$("update-install-run");
+    button.disabled = true;
     try {
-      const response = await fetch("/api/update/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      let body = "{}";
+      if (this.agentoonDesktop) {
+        const command = this.$("update-install-command").textContent;
+        const action = this.updateRestartsDesktop ? "Install the Agentoon update and restart the desktop service" : "Install the Agentoon update";
+        if (!this.updateInstallSupported || !await uiConfirm(`${action}?\n\n${command}`,
+          { title: "Update Agentoon", confirmLabel: "Install update" })) {
+          button.disabled = !this.updateInstallSupported;
+          return;
+        }
+        body = JSON.stringify({command});
+      }
+      this.$("update-install-state").textContent = "Starting…";
+      const response = await fetch("/api/update/install", { method: "POST", headers: { "Content-Type": "application/json" }, body });
       if (!response.ok) {
         throw new Error(`Update request failed (${response.status}): ${await response.text()}`);
       }
@@ -144,8 +168,11 @@ Object.assign(TermdeckApp.prototype, {
       if (!response.ok) throw new Error(`Could not read update progress (${response.status}): ${await response.text()}`);
       const result = await response.json();
       if (this.updateInstallInstanceId && result.instance_id !== this.updateInstallInstanceId) {
-        this.finishUpdateReconnection();
-        return;
+        if (!this.agentoonDesktop || await this.updatedServerVersionIsRunning()) {
+          this.finishUpdateReconnection();
+          return;
+        }
+        this.updateInstallInstanceId = null;
       }
       const running = result.state === "running" || result.state === "restarting";
       if (running && !this.updateInstallInstanceId) this.updateInstallInstanceId = result.instance_id;
@@ -153,7 +180,7 @@ Object.assign(TermdeckApp.prototype, {
         this.updateInstallRestartSeen = true;
         this.updateInstallReconnectUntil = Date.now() + 120000;
       }
-      this.$("update-install-state").textContent = { idle: "Ready", running: "Updating…", restarting: "Restarting service…", restart_failed: "Installed · restart failed", succeeded: "Installed · manual server restart needed", failed: "Update failed" }[result.state] || result.state;
+      this.$("update-install-state").textContent = { idle: "Ready", running: "Updating…", restarting: "Restarting service…", restart_failed: "Installed · restart failed", succeeded: this.agentoonDesktop ? "Installed · restart Agentoon to finish" : "Installed · manual server restart needed", failed: "Update failed" }[result.state] || result.state;
       const output = this.$("update-install-output");
       const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 30;
       output.textContent = result.output;
@@ -193,7 +220,8 @@ Object.assign(TermdeckApp.prototype, {
     clearTimeout(this.updateInstallTimer);
     this.updateInstallInstanceId = null;
     this.$("update-install-state").textContent = "Update complete · server is back online";
-    this.$("update-install-output").textContent += "\nTermDeck is back online. Reload this page to load the updated UI.\n";
+    const product = this.agentoonDesktop ? "Agentoon" : "TermDeck";
+    this.$("update-install-output").textContent += `\n${product} is back online. Reload this page to load the updated UI.\n`;
     this.$("update-install-run").textContent = "Reload page";
     this.$("update-install-run").disabled = false;
     this.$("update-install-run").onclick = () => location.reload();
@@ -206,7 +234,8 @@ Object.assign(TermdeckApp.prototype, {
     const query = String(this.$("keys-search")?.value || "").trim().toLowerCase();
     const references = this.vscodeMode ? VSCODE_REFERENCE_KEYS : REFERENCE_KEYS;
     let visibleRows = 0;
-    for (const sectionName of KEYBOARD_SHORTCUT_SECTIONS) {
+    const sections = this.agentoonDesktop ? ["Requests", ...KEYBOARD_SHORTCUT_SECTIONS] : KEYBOARD_SHORTCUT_SECTIONS;
+    for (const sectionName of sections) {
       const section = this.createShortcutSection(sectionName);
       let hasRows = false;
       for (const shortcut of this.keybindingDefinitions()) {
@@ -321,8 +350,20 @@ Object.assign(TermdeckApp.prototype, {
     menu.classList.remove("hidden");
     const title = document.createElement("div");
     title.className = "file-tab-settings-title stats-maintenance-title";
-    title.textContent = "Maintenance";
+    title.textContent = this.agentoonDesktop ? "Resource monitor & maintenance" : "Maintenance";
     menu.appendChild(title);
+    if (this.agentoonDesktop) {
+      const readout = document.createElement("div");
+      readout.className = "stats-maintenance-readout";
+      readout.innerHTML = `<div class="stats-maintenance-caption">Active terminal / server</div>
+        <div class="stats-maintenance-metrics">Loading CPU and memory…</div>
+        <canvas class="stats-maintenance-spark" width="240" height="44" role="img"
+          aria-label="Recent CPU and memory history"></canvas>
+        <div class="stats-maintenance-legend"><span>CPU</span><span>Memory</span></div>`;
+      menu.appendChild(readout);
+      this.drawSparkline(readout.querySelector("canvas"));
+      void this.pollStats();
+    }
     this.addContextItem(menu, "Terminal process report", () => void this.showTerminalProcessReport(), "list-tree");
     this.addContextItem(menu, "Reclaim orphan terminals", () => void this.reclaimOrphanTerminals(), "debug-disconnect");
     this.addContextItem(menu, "Kill terminals older than 24 hours", () => void this.killStaleTerminals(), "trash");
@@ -610,6 +651,9 @@ Object.assign(TermdeckApp.prototype, {
   closeContextMenu() {
     const menu = this.$("context-menu");
     if (menu) menu.classList.add("hidden");
+    if (this.contextMenuTarget?.type === "terminal-search-scope") {
+      this.contextMenuTarget.anchor?.setAttribute("aria-expanded", "false");
+    }
     this.contextMenuTarget = null;
   },
 
@@ -2206,6 +2250,7 @@ Object.assign(TermdeckApp.prototype, {
       return;
     }
     const hits = await res.json();
+    if (generation !== this.searchGeneration) return;
     resultsEl.textContent = "";
     const byFile = new Map();
     for (const hit of hits) {
@@ -2655,14 +2700,18 @@ Object.assign(TermdeckApp.prototype, {
 
 
   async pollStats() {
-    if (!this.settings.show_stats) return;
+    const menu = this.$("context-menu");
+    const readout = this.agentoonDesktop && menu && !menu.classList.contains("hidden")
+      ? menu.querySelector(".stats-maintenance-readout") : null;
+    if (!this.agentoonDesktop && !this.settings.show_stats) return;
     let data;
     try {
       const query = this.activeId ? `?session_id=${encodeURIComponent(this.activeId)}` : "";
       const res = await fetch(`/api/stats${query}`);
-      if (!res.ok) return;
+      if (!res.ok) throw new Error("Resource stats unavailable");
       data = await res.json();
     } catch (err) {
+      if (readout?.isConnected) readout.querySelector(".stats-maintenance-metrics").textContent = "CPU and memory unavailable";
       return;
     }
     this.statHistory.push({ cpu: data.app.cpu, rss: data.app.rss_kb });
@@ -2699,11 +2748,24 @@ Object.assign(TermdeckApp.prototype, {
     this.$("stat-spark").title = sparkDetail;
     this.$("bottombar-stats").title = `${cpuDetail}\n${memoryDetail}\n${sparkDetail}\nClick for maintenance`;
     this.drawSparkline();
+    if (readout?.isConnected) {
+      const metrics = readout.querySelector(".stats-maintenance-metrics");
+      metrics.replaceChildren();
+      for (const [metric, label] of [[cpuMetric, "CPU"], [memoryMetric, "Memory"]]) {
+        const row = metric.cloneNode(true);
+        const caption = document.createElement("span");
+        caption.textContent = label;
+        row.insertBefore(caption, row.lastElementChild);
+        metrics.append(row);
+      }
+      const graph = readout.querySelector("canvas");
+      graph.title = sparkDetail;
+      this.drawSparkline(graph);
+    }
   },
 
 
-  drawSparkline() {
-    const canvas = this.$("stat-spark");
+  drawSparkline(canvas = this.$("stat-spark")) {
     const ctx = canvas.getContext("2d");
     const w = canvas.width, h = canvas.height;
     ctx.clearRect(0, 0, w, h);

@@ -12,17 +12,22 @@ class DrawerFixture {
     const data = {
       tickets: {items: [{id: "first", title: "Investigate a long task title in the project drawer", status: "backlog",
         size: "M", impact: 3, priority_level: 3, extra: {kind: "task"}}], domains: ["data"], preferences: {}},
-      settings: {directory: "/fixture/.agentoon", location: "project", revision: "v1", settings: {version: 1, text_size: 15}},
+      "settings/prompts": {section: "coordinate", sections: ["coordinate"], revision: "p1", content: "Coordinate", default: "Coordinate", custom: false},
       questions: {questions: []},
     };
+    const legacySettings = [];
     await page.route("**/*", route => {
       const request = route.request(), {pathname} = new URL(request.url());
+      if (pathname === "/api/at/tickets" && request.method() === "POST") {
+        return route.fulfill({status: 201, json: {id: "created"}});
+      }
       if (request.method() !== "GET") return route.abort();
       if (pathname === "/p/fixture") return route.fulfill({contentType: "text/html", body: html});
       if (pathname.startsWith("/filebrowser/static/")) {
         return route.fulfill({path: path.join(__dirname, "..", pathname)});
       }
       if (pathname.startsWith("/static/")) return route.fulfill({path: path.join(assets, pathname.slice(8))});
+      if (pathname === "/api/at/settings") legacySettings.push(pathname);
       const payload = data[pathname.replace(/^\/api\/at\//, "")];
       return payload ? route.fulfill({json: payload}) : route.abort();
     });
@@ -35,7 +40,14 @@ class DrawerFixture {
             this.projects = [{name: "fixture", root: "/fixture"}];
             this.updateHeaderPickerDisplay("project");
             this.initializeMobileSidebar();
+            this.initFontSampleEditor();
+            this.saveSettings = () => {};
             this.applySettings({fitTerminals: false});
+            this.$("settings-gear").onclick = event => {
+              const pop = this.$("settings-popover");
+              if (pop.classList.contains("hidden")) this.openSettingsPopover(event.currentTarget);
+              else pop.classList.add("hidden");
+            };
             this.finishInitialPageContentLoading();
           };
         }, preference);
@@ -52,6 +64,7 @@ class DrawerFixture {
       await document.fonts.ready;
     });
     assert.equal(await page.locator("#at-tree .at-task-title").count(), 1);
+    assert.deepEqual(legacySettings, []);
   }
 
   async measure(page, preference, expected) {
@@ -97,20 +110,62 @@ class DrawerFixture {
     if (mobile) await page.locator("#mobile-sidebar-toggle").tap();
     const expected = mobile ? Math.min(width - 44, preference) : preference;
     await this.measure(page, preference, expected);
-    const navigation = ["#project-select", "#at-domain-row .at-dropdown", "#at-tools input", "#at-tools [aria-label='New request']",
-      "#at-insights button", "#at-tools [aria-label='Active only']",
-      "#view-terminals", "#view-project", "#view-search", "#view-git", "#keys-btn", "#settings-gear", "#at-settings button",
+    const navigation = ["#project-select", "#at-domain-row .at-dropdown", "#project-terminal-search-btn",
+      "[aria-label='New request in Active']", "[aria-label='New request in Backlog']",
+      "#at-insights button", "#at-request-controls [aria-label='Active only']",
+      "#view-terminals", "#view-project", "#view-search", "#view-git", "#keys-btn", "#settings-gear",
       "[aria-label='Add project or domain']"];
     if (mobile) navigation.push("#mobile-sidebar-pin", "#mobile-sidebar-collapse");
     await this.reachable(page, navigation);
+    assert.equal(await page.locator("#at-settings").count(), 0);
+    if (!mobile) {
+      await page.locator("#settings-gear").click();
+      assert.equal(await page.getByLabel("Role icon style").count(), 0);
+      assert.equal(await page.getByRole("button", {name: "Project settings", exact: true}).count(), 0);
+      const role = page.locator("#at-tree .at-kind");
+      assert.equal(await role.locator("svg circle").getAttribute("r"), "5");
+      await page.locator(".settings-font-size-row button.theme-toggle").click();
+      const samples = page.locator("#font-samples-list");
+      const range = page.locator("#font-samples-range");
+      const reset = page.locator("#font-samples-reset");
+      const checkSize = async (key, label, value, target, property) => {
+        await samples.locator(`[data-key="${key}"]`).click();
+        assert.ok((await samples.locator(`[data-key="${key}"]`).textContent()).includes(label));
+        const before = await target.evaluate((el, prop) => getComputedStyle(el)[prop], property);
+        await range.evaluate((el, size) => { el.value = size; el.dispatchEvent(new Event("input")); }, value);
+        assert.notEqual(await target.evaluate((el, prop) => getComputedStyle(el)[prop], property), before);
+        await reset.click();
+        assert.equal(await target.evaluate((el, prop) => getComputedStyle(el)[prop], property), before);
+      };
+      await checkSize("sidebar_font_size", "Request list", "24", page.locator("#at-tree .at-task-title"), "fontSize");
+      await checkSize("terminal_icon_size", "Role icons", "18", role, "width");
+      assert.equal(await page.locator("#font-samples-preview .at-role-icon svg").count(), 5);
+      await checkSize("system_font_size", "Menus / dialogs", "20", page.locator("#at-sidebar"), "fontSize");
+      await samples.locator('[data-key="terminal_font_size"]').click();
+      assert.match(await page.locator("#font-samples-selection-label").textContent(), /Transcript/);
+      assert.match(await page.locator("#font-samples-preview").textContent(), /Review the current feature cache/);
+      await page.keyboard.press("Escape");
+    }
+    for (const section of ["Active", "Backlog"]) {
+      await page.getByRole("button", {name: "New request in " + section}).click();
+      const form = page.locator("#at-tree .at-ticket-create");
+      await form.getByLabel("Title").fill("Request in " + section);
+      await form.getByLabel("Description").fill("Verify placement");
+      const sent = page.waitForRequest(request => request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/at/tickets");
+      await form.getByRole("button", {name: "Create", exact: true}).click();
+      assert.equal((await sent).postDataJSON().status, section.toLowerCase());
+      await form.waitFor({state: "detached"});
+    }
     if (mobile) {
       await page.locator("[aria-label='Add project or domain']").tap();
-      await page.locator(".at-sidebar-popup [aria-label='Project']").tap();
+      await page.locator(".at-sidebar-popup [aria-label='Add project…']").tap();
       await page.locator("#at-settings-panel [data-choose]").waitFor();
       await page.locator("#at-settings-panel [data-cancel]").tap();
-      await page.locator("#at-settings button").tap();
+      await page.locator("#settings-gear").tap();
+      await page.getByRole("button", {name: "Project prompts", exact: true}).tap();
       await page.locator("#at-settings-panel [data-save]").waitFor();
-      await page.locator("#at-settings-panel header button").tap();
+      await page.locator("#at-settings-panel [data-close]").tap();
       assert.ok(await page.evaluate(() => [1, 22, 43].every(offset =>
         document.elementFromPoint(innerWidth - offset, innerHeight / 2)?.closest("#main"))));
       await page.touchscreen.tap(width - 22, page.viewportSize().height / 2);
@@ -133,7 +188,7 @@ class SettingsFixture {
     const assets = path.join(__dirname, "..", "termdeck", "static");
     await page.route("**/*", route => route.fulfill({contentType: "text/html", body: `
       <html data-agentoon-desktop><body>
-      <div id="at-settings"></div><button id="settings-gear" style="position:fixed; bottom:8px">Native</button>
+      <button id="settings-gear" aria-label="Settings" style="position:fixed; bottom:8px">Settings</button>
       <div id="settings-popover" class="hidden"></div><div id="context-menu" class="hidden"></div>
       <div id="bottombar"><div id="bottombar-stats" tabindex="0"><span id="stat-text"></span>
       <canvas id="stat-spark" width="36" height="20"></canvas></div></div></body></html>`}));
@@ -154,10 +209,8 @@ class SettingsFixture {
     await page.evaluate(async () => {
       window.calls = [];
       window.stats = document.getElementById("bottombar-stats");
-      window.saved = {directory: "/root/" + "long/".repeat(30), location: "project", revision: "v1",
-        settings: {version: 1, text_size: 15}};
       const app = Object.assign(new TermdeckApp(), {
-        $: id => document.getElementById(id), projectSlug: "one", runningVersion: "fixture",
+        $: id => document.getElementById(id), projectSlug: "one", runningVersion: "fixture", agentoonDesktop: true,
         statHistory: [], settings: {show_stats: true, theme: "dark"},
         themeDefinition() { return THEME_BY_ID[this.settings.theme]; },
         buildRemoteAccessRow: () => document.createDocumentFragment(), buildLanAccessRow: () => document.createDocumentFragment(),
@@ -172,23 +225,28 @@ class SettingsFixture {
         async loadProjects() { sessionStorage.setItem("projects", "loaded"); },
       });
       stats.onclick = () => app.toggleStatsMaintenanceMenu(stats);
+      app.$("settings-gear").onclick = event => {
+        const pop = app.$("settings-popover");
+        if (pop.classList.contains("hidden")) app.openSettingsPopover(event.currentTarget);
+        else pop.classList.add("hidden");
+      };
+      window.promptFiles = {coordinate: {revision: "p1", content: "Coordinate", custom: false},
+        code: {revision: "p2", content: "Code", custom: false}};
       window.AT = {project: "one", app,
         async refresh() { calls.push(["refresh"]); dispatchEvent(new Event("at:data")); },
         async api(route, options) {
           const body = options?.body;
           calls.push([route, body]);
-          if (route === "settings") {
-            if (window.offline) return {location: "custom", directory: "/drive/settings", recovery_revision: "offline-v1"};
-            if (body) saved.settings = body.settings;
-            return saved;
+          if (route.startsWith("settings/prompts?section=")) {
+            const section = new URLSearchParams(route.split("?")[1]).get("section");
+            return {section, sections: Object.keys(promptFiles), default: section, ...promptFiles[section]};
           }
-          if (route === "settings/recover") {
-            if (window.stale) throw new Error("Storage changed. Reopen settings to review it.");
-            window.offline = false;
-            return saved;
+          if (route === "settings/prompts") {
+            const current = promptFiles[body.section];
+            if (current.revision !== body.revision) throw new Error("Instruction changed");
+            Object.assign(current, {revision: current.revision + "-saved", content: body.content, custom: true});
+            return {section: body.section, sections: Object.keys(promptFiles), default: body.section, ...current};
           }
-          if (route === "settings/review") return JSON.parse(body.source);
-          if (route === "settings/switch") return {...saved, location: body.location, settings: {version: 1, text_size: 16}};
           if (route.startsWith("settings/folders?")) return {folders: ["src", "wide".repeat(30)]};
           if (route === "settings/domain") return {domain: "src/" + body.leaf};
           if (route === "settings/choose") return window.choice || {cancelled: true};
@@ -204,77 +262,73 @@ class SettingsFixture {
 
   async settings(page) {
     const panel = page.locator("#at-settings-panel");
-    const gear = page.locator("#at-settings button");
-    assert.equal(await gear.count(), 1);
+    const gear = page.locator("#settings-gear");
+    const pop = page.locator("#settings-popover");
+    assert.equal(await page.locator("#at-settings").count(), 0);
     await gear.press("Enter");
-    assert.equal(await panel.isVisible(), true);
-    assert.equal(await panel.locator("#stat-text").textContent(), "— 7%— 256kb");
-    await page.locator("#bottombar-stats").click();
-    assert.equal(await page.evaluate(() => AT.app.statsMaintenanceMenuOpen()), true);
-    await page.locator("#bottombar-stats").click();
-    await panel.locator("[data-theme]").click();
+    assert.equal(await pop.isVisible(), true);
     assert.equal(await panel.isVisible(), false);
+    assert.equal(await page.locator("#bottombar-stats").isVisible(), false);
+    await pop.locator(".settings-row").filter({hasText: "Resource monitor"}).getByRole("button").click();
+    await page.waitForFunction(() => document.querySelector(".stats-maintenance-readout")?.textContent.includes("7%"));
+    assert.equal(await page.evaluate(() => AT.app.statsMaintenanceMenuOpen()), true);
+    assert.deepEqual(await page.locator(".stats-maintenance-metrics .stat-metric").allTextContents(), ["CPU— 7%", "Memory— 256kb"]);
+    const graph = page.locator(".stats-maintenance-spark");
+    assert.equal(await graph.isVisible(), true);
+    assert.equal(await graph.evaluate(canvas =>
+      canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data.some((value, index) => index % 4 === 3 && value > 0)), true);
+    await page.evaluate(() => document.getElementById("context-menu").classList.add("hidden"));
+    await gear.press("Enter");
     await page.locator(".settings-theme-toggle").click();
     await page.locator(".settings-theme-list").selectOption("light");
     assert.equal(await page.evaluate(() => AT.app.settings.theme), "light");
-    await page.locator(".settings-row").filter({hasText: "Resource monitor"}).getByRole("button").click();
-    await page.locator("#settings-popover").press("Escape");
-    await gear.press("Enter");
-    assert.equal(await page.locator("#bottombar-stats").isVisible(), false);
-    await page.evaluate(() => { AT.app.settings.show_stats = true; AT.app.applySettings(); });
-    assert.equal(await page.evaluate(() => document.querySelector("#at-settings-panel #bottombar-stats") === stats), true);
-    await panel.locator("input[type=file]").setInputFiles({
-      name: "settings.json", mimeType: "application/json", buffer: Buffer.from('{"version":1,"text_size":22}'),
-    });
-    await panel.getByText("Review import", {exact: false}).waitFor();
-    assert.equal(await page.evaluate(() => saved.settings.text_size), 15);
-    await panel.locator("[data-save]").click();
-    assert.equal(await page.evaluate(() => getComputedStyle(AT.settings.panel).fontSize), "22px");
-    const download = page.waitForEvent("download");
-    await panel.locator("[data-export]").click();
-    const file = await download;
-    assert.equal(file.suggestedFilename(), "agentoon-settings.json");
-    const text = await require("node:fs/promises").readFile(await file.path(), "utf8");
-    assert.deepEqual(JSON.parse(text), {version: 1, text_size: 22});
-    for (const width of [320, 375, 1200]) {
-      await page.setViewportSize({width, height: 540});
-      assert.equal(await panel.evaluate(p => p.scrollWidth <= p.clientWidth && p.getBoundingClientRect().right <= innerWidth), true);
-    }
-    await panel.locator("select").selectOption("home");
-    await panel.locator("[data-switch]").click();
-    assert.equal(await panel.locator("input[type=number]").inputValue(), "16");
-    await page.keyboard.press("Escape");
-    assert.equal(await gear.evaluate(g => g === document.activeElement), true);
+    assert.equal(await pop.getByRole("button", {name: "Project settings", exact: true}).count(), 0);
+    assert.equal(await page.evaluate(() => calls.some(([route]) => route === "settings")), false);
+    await pop.getByRole("button", {name: "Project prompts", exact: true}).click();
+    const prompt = panel.getByLabel("Project instruction text");
+    await panel.getByText("Bundled", {exact: true}).waitFor();
+    assert.equal(await panel.locator("[data-project-context]").textContent(), "one");
+    await prompt.fill("Unsaved coordinate draft");
+    await page.evaluate(() => { AT.project = AT.app.projectSlug = "two"; dispatchEvent(new Event("at:data")); });
     await gear.click();
+    await pop.getByRole("button", {name: "Project prompts", exact: true}).click();
+    assert.equal(await panel.locator("[data-project-context]").textContent(), "two");
+    await panel.getByText("Bundled", {exact: true}).waitFor();
+    assert.equal(await prompt.inputValue(), "Coordinate");
+    await page.evaluate(() => { AT.project = AT.app.projectSlug = "one"; dispatchEvent(new Event("at:data")); });
+    await gear.click();
+    await pop.getByRole("button", {name: "Project prompts", exact: true}).click();
+    await panel.getByText("Unsaved instruction restored.").waitFor();
+    assert.equal(await prompt.inputValue(), "Unsaved coordinate draft");
+    await panel.locator("[data-section]").selectOption("code");
+    assert.equal(await prompt.inputValue(), "Code");
+    await panel.locator("[data-section]").selectOption("coordinate");
+    assert.equal(await prompt.inputValue(), "Unsaved coordinate draft");
+    await panel.locator("[data-menu]").click();
+    assert.equal(await pop.isVisible(), true);
+    await pop.getByRole("button", {name: "Project prompts", exact: true}).click();
+    await panel.getByText("Unsaved instruction restored.").waitFor();
+    assert.equal(await prompt.inputValue(), "Unsaved coordinate draft");
+    await panel.locator("[data-save]").click();
+    assert.deepEqual(await page.evaluate(() => calls.at(-1)), ["settings/prompts", {section: "coordinate", revision: "p1", content: "Unsaved coordinate draft"}]);
+    await panel.getByText("Project instruction saved.").waitFor();
+    await prompt.fill("Draft after save");
+    await panel.locator("[data-menu]").click();
+    await page.evaluate(() => Object.assign(promptFiles.coordinate, {revision: "remote", content: "Remote instruction"}));
+    await pop.getByRole("button", {name: "Project prompts", exact: true}).click();
+    await panel.getByText(/Draft restored. The saved instruction changed/).waitFor();
+    await panel.locator("[data-save]").click();
+    await panel.getByText("Instruction changed", {exact: true}).waitFor();
+    assert.equal(await prompt.inputValue(), "Draft after save");
+    await panel.locator("[data-discard]").click();
+    assert.equal(await prompt.inputValue(), "Remote instruction");
     await page.mouse.click(1150, 60);
     assert.equal(await panel.isVisible(), false);
   }
 
-  async recovery(page) {
-    await page.evaluate(() => { window.offline = window.stale = true; });
-    const panel = page.locator("#at-settings-panel");
-    const gear = page.locator("#at-settings button");
-    await gear.click();
-    assert.match(await panel.locator("[role=status]").innerText(), /unavailable.*\/drive\/settings/);
-    assert.equal(await panel.locator("[data-save]").isVisible(), false);
-    assert.equal(await page.evaluate(() => calls.some(([route]) => route === "settings/recover")), false);
-    const recover = panel.getByRole("button", {name: "Return to project storage"});
-    await recover.click();
-    assert.match(await panel.locator("[role=status]").innerText(), /Storage changed/);
-    await page.keyboard.press("Escape");
-    await page.evaluate(() => { window.stale = false; });
-    await gear.click();
-    await recover.click();
-    assert.deepEqual(await page.evaluate(() => calls.at(-1)), ["settings/recover", {recovery_revision: "offline-v1"}]);
-    assert.equal(await recover.isVisible(), false);
-    assert.equal(await panel.locator("select").inputValue(), "project");
-    assert.equal(await panel.locator("input[type=number]").inputValue(), "22");
-    assert.equal(await panel.locator("[data-save]").isVisible(), true);
-    await page.keyboard.press("Escape");
-  }
-
   async peerStyles(page) {
     await page.evaluate(() => {
+      document.documentElement.style.setProperty("--system-font-size", "19px");
       document.body.insertAdjacentHTML("beforeend", `
         <div id="peers">
           <button class="at-primary">Save</button>
@@ -313,7 +367,7 @@ class SettingsFixture {
         const style = getComputedStyle(node);
         return [style.fontSize, style.scrollbarColor];
       });
-      assert.equal(css[0], "22px");
+      assert.equal(css[0], "19px");
       assert.notEqual(css[1], "auto");
     }
     assert.deepEqual(await page.locator("#peers button:last-child").evaluateAll(buttons =>
@@ -367,7 +421,6 @@ class SettingsFixture {
       page.on("pageerror", error => { console.error(error.message); errors.push(error.message); });
       await this.install(page);
       await this.settings(page);
-      await this.recovery(page);
       await this.peerStyles(page);
       await this.folders(page);
       assert.deepEqual(errors, []);

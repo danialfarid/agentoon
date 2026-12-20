@@ -84,6 +84,9 @@ class ActivityTest(unittest.TestCase):
             def checked(self, path: Path) -> Path:
                 return self.root / path
 
+            def runtime(self, path: Path, create: bool = False) -> Path:
+                return path
+
             def read(self, path: Path) -> str:
                 return path.read_text(encoding="utf-8")
 

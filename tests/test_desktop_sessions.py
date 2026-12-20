@@ -200,6 +200,8 @@ class DesktopSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def act(self, action: str = "play", expected: str | None = None, project: str = "alpha",
                   id: str = "parent/leaf", **settings: object) -> Any:
+        if action == "renew" and not settings.get("retry_retirement"):
+            settings.setdefault("first_message", "Investigate the latest request")
         if action != "play" and "lifecycle_token" not in settings:
             status = (await self.get(id, project)).json()
             if cap := status.get("lifecycle"):
@@ -1179,7 +1181,7 @@ class DesktopSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["session_id"] for row in self.server.closed], [old])
         self.assertEqual(self.server._create_session.call_args.args[0].permission, "workspace-write")
         bootstrap = self.server._submit_prompt.call_args.args[1].text
-        self.assertIn("Wait for the next user message", bootstrap)
+        self.assertEqual(bootstrap, "Investigate the latest request")
         self.assertNotIn("Private earlier", bootstrap)
         self.assertEqual(len(result.json()["history"]), 1)
 
@@ -1335,7 +1337,7 @@ class DesktopSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["created"]["model_name"], "model")
         self.assertIn("model_reasoning_effort", state["created"]["additional_args"])
         self.assertFalse({"command", "session_ref", "fork", "origin_session"} & state["created"].keys())
-        self.assertIn("Wait for the next user message", state["bootstrap"])
+        self.assertEqual(state["bootstrap"], "Investigate the latest request")
         self.assertNotIn("Prior work not to replay", state["bootstrap"])
         self.assertEqual((await self.act("renew", lifecycle_token=old["lifecycle"]["token"])).status_code, 409)
         state["fail_close"] = False

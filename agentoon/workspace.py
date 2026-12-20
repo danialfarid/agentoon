@@ -14,6 +14,8 @@ from pydantic import AliasChoices, Field, ValidationInfo, model_validator
 from agentoon.config import (
     CONFIG,
     DESCRIPTION_LIMIT,
+    SETTINGS,
+    ROOT_SPECIALISTS,
     Assignment,
     Choice,
     Config,
@@ -24,6 +26,7 @@ from agentoon.config import (
     Text,
 )
 from agentoon.labels import TaskLabel
+from agentoon.storage import PortableMemory, ProjectStore, RequestMemory, RequestRecord
 from agentoon.memory_log import MemoryLog
 from agentoon.task_description import DESCRIPTION, TICKET, CalendarDate, Size, Status, TaskDescription
 
@@ -110,10 +113,13 @@ class Context:
 
 
 class Workspace:
+    store: ProjectStore | None = None
+
     def __init__(self, root: Path, verbose: bool = False, termdeck_port: int | None = None) -> None:
         self.verbose = verbose
         self.root = root.resolve(strict=True)
         self.config = Config.read(self.root)
+        self.store = ProjectStore(self.root) if (self.root / SETTINGS).exists() else None
         self.interactive = False
         from agentoon.deck import Deck
         self.termdeck_port = Deck(self.root, termdeck_port).port
@@ -129,9 +135,13 @@ class Workspace:
         Path(temporary.name).replace(path)
 
     @staticmethod
-    def initialize(root: Path, *, legacy_tasks: bool = False) -> None:
+    def initialize(root: Path, *, legacy_tasks: bool = False, portable: bool = False) -> None:
         defaults = Path(__file__).with_name("defaults.toml")
-        with (root / CONFIG).open("x", encoding="utf-8") as output:
+        if Config.path(root).exists():
+            raise FileExistsError(Config.path(root))
+        path = root / (SETTINGS if portable else CONFIG)
+        path.parent.mkdir(exist_ok=True)
+        with path.open("x", encoding="utf-8") as output:
             output.write(defaults.read_text(encoding="utf-8"))
         if legacy_tasks:
             (root / TASKS).mkdir(exist_ok=True)
@@ -139,6 +149,27 @@ class Workspace:
         if not standards.exists():
             Workspace.save(standards, (Path(__file__).with_name("prompts") / standards.name).read_text(encoding="utf-8"))
         Workspace.create_memory(root)
+
+    def record(self, folder: Path) -> RequestRecord | None:
+        if not self.store or folder.parts[:len(self.root.parts)] != self.root.parts:
+            return None
+        candidate = self.store.records.get(self.task_name(folder))
+        return candidate if candidate and self.task_base(folder) else None
+
+    def runtime(self, folder: Path, create: bool = False) -> Path:
+        if not self.record(folder):
+            return folder
+        from agentoon.request_tree import RequestTree
+
+        path = self.checked(Path(".agentoon/runtime") / RequestTree.identifier(self, folder))
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def stored(self, folder: Path) -> Path:
+        if self.store and (record := self.record(folder)):
+            return self.store.paths[record.id] / ("requests.jsonl" if record.parent else "request.md")
+        return self.ticket_file(folder)
 
     @staticmethod
     def memory_path(folder: Path, name: str) -> Path:
@@ -207,7 +238,7 @@ class Workspace:
         return self.storage_owner(base)
 
     def task_base(self, folder: Path) -> Path | None:
-        parts = folder.relative_to(self.root).parts
+        parts = self.project_parts(folder)
         for index, part in enumerate(parts):
             if part == METADATA and index + 1 < len(parts) and parts[index + 1] == REQUEST_FOLDER:
                 storage = REQUESTS
@@ -230,11 +261,17 @@ class Workspace:
         base = self.top_task(task).parent
         return [folder for folder in self.ancestry(task) if folder.is_relative_to(base)]
 
+    def project_parts(self, path: Path) -> tuple[str, ...]:
+        prefix = self.root.parts
+        if path.parts[:len(prefix)] != prefix:
+            raise ValueError(f"Outside project: {path}")
+        return path.parts[len(prefix):]
+
     def task_name(self, task: Path) -> str:
-        base = self.root / TASKS
-        if task.is_relative_to(base) and TASKS not in task.relative_to(base).parts:
-            return str(task.relative_to(base))
-        return str(task.relative_to(self.root))
+        parts = self.project_parts(task)
+        if parts and parts[0] == TASKS and TASKS not in parts[1:]:
+            parts = parts[1:]
+        return "/".join(parts) or "."
 
     def archived(self, folder: Path) -> bool:
         base = self.task_base(folder)
@@ -245,6 +282,8 @@ class Workspace:
         return folder / (REQUEST_TICKET if base and self.request_storage(base) else TICKET)
 
     def requester(self, folder: Path) -> Path | None:
+        if record := self.record(folder):
+            return self.task(record.parent) if record.parent else None
         link = self.checked(folder.relative_to(self.root) / REQUESTER)
         if link.is_file():
             parent = self.task(self.read(link))
@@ -271,7 +310,7 @@ class Workspace:
                    for i, part in enumerate(parts)):
             raise ValueError(f"Invalid request name {name!r}")
         if METADATA not in parts and LEGACY_REQUESTS not in parts and (TASKS not in parts or len(parts) == 1):
-            storage = next((key for key in (TASKS, REQUESTS, LEGACY_REQUESTS)
+            storage = TASKS if self.store and name in self.store.records else next((key for key in (TASKS, REQUESTS, LEGACY_REQUESTS)
                             if (self.root / key / parts[0]).is_dir()), TASKS)
             parts.insert(0, storage)
         folder = self.checked(Path(*parts))
@@ -289,6 +328,8 @@ class Workspace:
         return folder
 
     def task_description(self, task: Path) -> tuple[TaskDescription | None, str]:
+        if record := self.record(task):
+            return record.plan.model_copy(deep=True), ""
         ticket = self.checked(self.ticket_file(task).relative_to(self.root))
         if ticket.is_symlink():
             raise ValueError(f"Symlinked ticket: {ticket}")
@@ -302,6 +343,14 @@ class Workspace:
         return TaskDescription.parse(self.read(path), path)
 
     def save_task_description(self, task: Path, plan: TaskDescription, body: str) -> Path:
+        if self.store and (record := self.record(task)):
+            with self.store.change(record.id) as updated:
+                if updated.plan != record.plan:
+                    raise ValueError("Request changed. Reload before editing.")
+                if record.goal == record.plan.description and plan.description:
+                    updated.goal = plan.description
+                updated.plan = plan
+            return self.stored(task)
         ticket = self.checked(self.ticket_file(task).relative_to(self.root))
         if ticket.is_symlink():
             raise ValueError(f"Symlinked ticket: {ticket}")
@@ -341,7 +390,7 @@ class Workspace:
 
     def mark(self, task: Path, status: Status, *, locked: bool = False) -> None:
         if not locked:
-            with self.checked((task / ".state.lock").relative_to(self.root)).open("a") as lock:
+            with self.checked((self.runtime(task, True) / ".state.lock").relative_to(self.root)).open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.mark(task, status, locked=True)
             return
@@ -374,12 +423,26 @@ class Workspace:
         return source
 
     def task_scope(self, task: Path) -> Scope:
+        if record := self.record(task):
+            return record.scope.model_copy(deep=True)
+        if (domain := self.config.domains.get(str(task.relative_to(self.root)))) is not None:
+            return Scope.model_validate(domain.model_dump(include=set(Scope.model_fields), exclude_none=True))
         return Scope.model_validate(tomllib.loads(self.read(task / CONFIG)))
 
     def description(self, folder: Path) -> str:
+        if record := self.record(folder):
+            title = record.plan.title
+            if (record.parent and record.plan.description and folder.name.startswith("r-")
+                    and title == " ".join(record.plan.description.split())[:DESCRIPTION_LIMIT]):
+                return TaskLabel.request_title(record.plan.description)
+            return title or folder.name
         if self.task_base(folder) and ((folder / DESCRIPTION).is_file() or self.ticket_file(folder).exists() or self.ticket_file(folder).is_symlink()):
             plan, _ = self.task_description(folder)
             if plan and plan.title:
+                if (plan.description and folder.name.startswith("r-")
+                        and plan.title == " ".join(plan.description.split())[:DESCRIPTION_LIMIT]
+                        and (folder / REQUESTER).is_file()):
+                    return TaskLabel.request_title(plan.description)
                 return plan.title
         knowledge = self.memory_path(folder, KNOWLEDGE)
         if knowledge.is_file() and not knowledge.is_symlink():
@@ -394,7 +457,7 @@ class Workspace:
         scopes = [TaskLabel.display_package(name) for name in packages]
         label = TaskLabel.for_task(self.root, task, scopes, self.description(task))
         role = kind if task != self.top_task(task) else ""
-        return TaskLabel("Ops" if kind == "ops" else label.scope, label.purpose, role)
+        return TaskLabel(ROOT_SPECIALISTS.get(kind, label.scope), label.purpose, role)
 
     def can_resume(self, saved: DomainSession) -> bool:
         backend_matches = saved.backend == self.backend or (self.interactive and saved.backend == "direct")
@@ -432,10 +495,24 @@ class Workspace:
             raise ValueError("A follow-up must use the original domain")
         return saved.package
 
-    def folders(self) -> Iterator[tuple[Path, list[str]]]:
+    def folders(self, *, include_requests: bool = True) -> Iterator[tuple[Path, list[str]]]:
         excluded = {"node_modules", "__pycache__", "vendor", "build", "dist", *self.config.exclude_dirs}
+        if include_requests and self.store:
+            self.store.reload()
+            for record in tuple(self.store.records.values()):
+                path = self.task(record.id)
+                if self.task_name(path) != record.id:
+                    raise ValueError(f"Invalid request identity: {record.id}")
+                metadata = [GOAL, CONFIG, TICKET, KNOWLEDGE, MEMORY]
+                runtime = self.runtime(path)
+                if runtime.is_dir():
+                    metadata.extend(os.listdir(runtime))
+                yield path, metadata
         for directory, folders, files in os.walk(self.root):
             folder = Path(directory)
+            if self.store and folder == self.store.base:
+                folders.clear()
+                continue
             if folder != self.root and folder.name == METADATA:
                 folders[:] = [name for name in folders if name == REQUEST_FOLDER]
                 continue
@@ -456,6 +533,13 @@ class Workspace:
                 folders[:] = [name for name in folders if name.casefold() != "archive"]
             yield folder, files
 
+    def request_domain(self, folder: Path) -> Path:
+        _, packages = self.task_ownership(folder)
+        return self.package(packages[0]) if len(packages) == 1 else self.task_owner(folder)
+
+    def delegation_root(self, caller: Path) -> Path:
+        return self.request_domain(caller) if self.requester(caller) else self.root
+
     def directory(self, caller: Path, *, for_prompt: bool = False) -> dict[str, object]:
         domains: list[str] = []
         tasks: list[str] = []
@@ -467,6 +551,7 @@ class Workspace:
         base = self.task_base(caller) or self.root / TASKS
         _, packages = self.task_ownership(caller)
         owners = [self.package(name) for name in packages] or [self.storage_owner(base)]
+        routing_root = self.delegation_root(caller) if for_prompt and self.is_request(caller) else None
         if (pool := self.allowed_agents(base)) is not None:
             allowed[TASKS] = [model for model in available if self.config.fresh_allowed(model, pool, available)]
         for folder, files in self.folders():
@@ -484,7 +569,10 @@ class Workspace:
                 relative = folder.relative_to(self.root)
                 if any(part.casefold() in TEST_DIRECTORIES for part in relative.parts):
                     continue
-                if not any(folder.is_relative_to(owner) or owner.is_relative_to(folder) for owner in owners):
+                if routing_root is not None:
+                    if not folder.is_relative_to(routing_root):
+                        continue
+                elif not any(folder.is_relative_to(owner) or owner.is_relative_to(folder) for owner in owners):
                     continue
                 name = str(relative)
                 domains.append(name)
@@ -492,7 +580,7 @@ class Workspace:
                 if pool is not None:
                     allowed[name] = [model for model in available if self.config.fresh_allowed(model, pool, available)]
         siblings = ["@" + name for name in self.config.tools.sibling_sources
-                    if self.root in owners or "@" + name in packages]
+                    if routing_root == self.root or self.root in owners or "@" + name in packages]
         for name in siblings:
             pool = self.allowed_agents(self.checked(Path(".agentoon/sources") / name[1:]))
             if pool is not None:
@@ -503,6 +591,8 @@ class Workspace:
                                                            for name, models in allowed.items()}}
         if siblings:
             directory["sibling_sources"] = siblings
+        if for_prompt and self.is_request(caller):
+            domains = [name for name in domains if self.root / name not in owners]
         directory["domains"] = self.domain_outline(domains, DOMAIN_DIRECTORY_LIMIT) if for_prompt else domains
         directory["tasks"] = tasks
         directory["follow-up"] = agents
@@ -549,6 +639,13 @@ class Workspace:
         return "\n".join(lines)
 
     def prompt_identity(self, caller: Path) -> str:
+        if self.is_request(caller):
+            from agentoon.request_tree import RequestTree
+
+            parent = self.requester(caller)
+            return json.dumps({"request": RequestTree.identifier(self, caller),
+                               "requester": RequestTree.identifier(self, parent) if parent else "user"},
+                              separators=(",", ":"))
         identity = {"task_id": self.task_name(caller), "path": str(caller.relative_to(self.root))}
         if parent := self.requester(caller):
             identity["requester"] = self.task_name(parent)
@@ -558,14 +655,34 @@ class Workspace:
 
     def prompt_directory(self, caller: Path) -> str:
         directory = self.directory(caller, for_prompt=True)
+        if self.is_request(caller):
+            from agentoon.request_tree import RequestTree
+
+            directory.pop("tasks", None)
+            directory.pop("follow-up", None)
+            directory["requests"] = RequestTree(self).outline(caller, open_only=True)
         directory["available"] = list(directory["available"])
         return json.dumps(directory, ensure_ascii=False, separators=(",", ":"))
 
     def create_scope(self, folder: Path, scope: Scope, goal: str | None = None, *, requirements: str = "",
                      plan: TaskDescription | None = None, assignment: Assignment | None = None,
-                     manual_board_task: bool = False) -> None:
+                     manual_board_task: bool = False, requester: str | None = None) -> None:
         for name in scope.packages or []:
             self.package(name)
+        if self.store and goal is None:
+            if scope.agents is not None:
+                relative = str(folder.relative_to(self.root))
+                settings = self.root / SETTINGS
+                with self.store.lock(settings.parent):
+                    raw = settings.read_text()
+                    if relative in tomllib.loads(raw).get("domains", {}):
+                        raise FileExistsError(f"Edit the existing domain in {settings}")
+                    raw += f"\n[domains.{json.dumps(relative)}]\nagents = {json.dumps(scope.agents)}\n"
+                    config = Config.model_validate(tomllib.loads(raw))
+                    self.store.write(settings, raw)
+                    self.config = config
+            self.create_memory(folder)
+            return
         if goal is not None:
             if not goal.strip():
                 raise ValueError("Task goal is empty")
@@ -574,7 +691,7 @@ class Workspace:
             child = folder != self.top_task(folder)
             if not child and (folder.parent / "archive" / folder.name).exists():
                 raise FileExistsError("An archived task already has this name")
-            if child and not ((folder.parent / GOAL).is_file() or (folder.parent / DESCRIPTION).is_file() or self.ticket_file(folder.parent).is_file()):
+            if child and not (self.record(folder.parent) or (folder.parent / GOAL).is_file() or (folder.parent / DESCRIPTION).is_file() or self.ticket_file(folder.parent).is_file()):
                 raise ValueError("Create the parent task first")
             if manual_board_task and (scope.kind != "task" or plan is None or assignment is not None):
                 raise ValueError("Manual board creation requires a planned task")
@@ -586,9 +703,11 @@ class Workspace:
                 self.task_settings(folder, scope)
             elif (child and plan is None) or scope.model is not None or scope.effort is not None:
                 assignment = self.validate_choice(folder, scope)
-            if not child:
-                folder.parent.mkdir(parents=True, exist_ok=True)
-            folder.mkdir()
+            portable = self.store is not None and self.is_request(folder)
+            if not portable:
+                if not child:
+                    folder.parent.mkdir(parents=True, exist_ok=True)
+                folder.mkdir()
             if isinstance(scope, Step):
                 fields = {key: getattr(scope, key) for key in ("points", "impact", "size", "eta_date") if key in scope.model_fields_set}
                 plan = TaskDescription.model_validate({"status": "active", **fields})
@@ -603,12 +722,19 @@ class Workspace:
             values["description"] = goal
             values["requirements"] = requirements if requirements.strip() != goal.strip() else ""
             plan = TaskDescription.model_validate(values)
+            if portable and self.store:
+                owner = self.task_owner(folder)
+                if scope.kind in {"domain", "reader", "code"} and not scope.packages and owner != self.root:
+                    scope = scope.model_copy(update={"packages": [str(owner.relative_to(self.root))]})
+                self.store.create(RequestRecord(id=self.task_name(folder), parent=requester, plan=plan, goal=goal,
+                                                scope=scope, assignment=assignment))
+                return
             self.save_task_description(folder, plan, "")
             if assignment:
                 self.save(folder / ASSIGNMENT, assignment.model_dump_json(exclude_none=True))
             self.save(folder / GOAL, goal.strip() + "\n")
         lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}"
-                 for key, value in scope.model_dump(include={"kind", "packages", "agents"}, exclude_none=True).items()]
+                 for key, value in scope.model_dump(include={"kind", "packages", "agents", "permission"}, exclude_none=True).items()]
         with (folder / CONFIG).open("x", encoding="utf-8") as output:
             output.writelines(line + "\n" for line in lines)
         self.create_memory(folder)
@@ -631,8 +757,28 @@ class Workspace:
         folder = self.checked(folder.relative_to(self.root))
         if folder.parent == self.root / ".agentoon/sources":
             folder.mkdir(parents=True, exist_ok=True)
-        self.create_memory(folder)
-        path = self.memory_path(folder, MEMORY)
+        if self.store and (row := self.record(folder)):
+            if row.parent:
+                from agentoon.compaction import Compaction
+                import time
+
+                with self.store.change(row.id) as updated:
+                    updated.memory = (updated.memory.rstrip() + "\n" + addition).strip()
+                    updated.noted = time.time()
+                    updated.operation = None
+                Compaction(self).request(folder)
+                return
+            target = self.store.paths[row.id]
+        else:
+            target = folder
+        self.create_memory(target)
+        if self.store and isinstance(log := self.memory_log(folder), PortableMemory):
+            from agentoon.compaction import Compaction
+
+            log.append(addition)
+            Compaction(self).request(folder)
+            return
+        path = self.memory_path(target, MEMORY)
         data = ("\n" + addition + "\n").encode("utf-8")
         descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o666)
         try:
@@ -645,15 +791,22 @@ class Workspace:
 
         Compaction(self).request(folder)
 
-    def memory_log(self, folder: Path) -> MemoryLog:
+    def memory_log(self, folder: Path) -> MemoryLog | RequestMemory:
         folder = self.checked(folder.relative_to(self.root))
-        return MemoryLog(folder, self.memory_path(folder, MEMORY), self.memory_path(folder, KNOWLEDGE))
+        if self.store and (row := self.record(folder)):
+            if row.parent:
+                return RequestMemory(self.store, row.id)
+            folder = self.store.paths[row.id]
+        kind = PortableMemory if self.store and not (folder / ".memory-log").exists() else MemoryLog
+        return kind(folder, self.memory_path(folder, MEMORY), self.memory_path(folder, KNOWLEDGE))
 
     def ancestry(self, folder: Path) -> list[Path]:
         return [parent for parent in reversed(folder.parents) if parent.is_relative_to(self.root)] + [folder]
 
     def read(self, path: Path) -> str:
         path = self.checked(path.relative_to(self.root))
+        if (record := self.record(path.parent)) and path.name == GOAL:
+            return record.goal
         if path.name in (MEMORY, LEGACY_NAMES[MEMORY]):
             folder = path.parent.parent if path.parent.name == METADATA else path.parent
             return self.memory_log(folder).snapshot().text.strip()
@@ -662,11 +815,24 @@ class Workspace:
     def allowed_agents(self, folder: Path) -> list[str] | None:
         for parent in reversed(self.ancestry(folder)[1:]):
             path = parent / CONFIG
-            if path.is_file() and (agents := self.task_scope(parent).agents) is not None:
+            if (path.is_file() or str(parent.relative_to(self.root)) in self.config.domains or self.record(parent)) and (
+                    agents := self.task_scope(parent).agents) is not None:
                 return agents
-        return None
+        return self.config.defaults.agents
+
+    def role_defaults(self, folder: Path, role: str) -> tuple[str | None, str | None]:
+        model = effort = None
+        for settings in (self.config.defaults, *(self.config.domains.get(str(path.relative_to(self.root)))
+                                                for path in self.ancestry(folder))):
+            if settings:
+                model = getattr(settings, role, None) or model
+                if isinstance(settings.effort, str):
+                    effort = settings.effort
+        return model, effort
 
     def assignment(self, task: Path, scope: Scope) -> Assignment | None:
+        if record := self.record(task):
+            return record.assignment
         if (task / ASSIGNMENT).is_file():
             assignment = Assignment.model_validate_json(self.read(task / ASSIGNMENT))
             if assignment.route and (assignment.model != f"{assignment.route.provider}:{assignment.route.name}"
@@ -677,20 +843,44 @@ class Workspace:
             return Assignment(model=scope.model, effort=scope.effort)
         return None
 
-    def notes(self, folders: list[Path], names: tuple[str, ...], sources: list[Path] | None = None) -> str:
+    def context_label(self, folder: Path, category: str, current: Path | None = None) -> str:
+        if folder == self.root:
+            return f"Project {category}"
+        if self.task_base(folder):
+            from agentoon.request_tree import RequestTree
+
+            if folder == current:
+                return f"Request {category}"
+            return f"Request {category}: {RequestTree.identifier(self, folder)}"
+        if folder.parent == self.root / ".agentoon" and folder.name in ROOT_SPECIALISTS:
+            return f"{ROOT_SPECIALISTS[folder.name]} {category}"
+        return f"Domain {category}: {folder.relative_to(self.root)}"
+
+    def notes(self, folders: list[Path], names: tuple[str, ...], sources: list[Path] | None = None,
+              *, current: Path | None = None) -> str:
         blocks: list[str] = []
         for folder in folders:
             for name in names:
-                path = self.memory_path(folder, name)
-                if not path.is_file():
-                    continue
-                if sources is not None:
-                    sources.append(path)
-                if content := self.read(path):
-                    blocks.append(f"[{path.relative_to(self.root)}]\n{content}")
+                row = self.record(folder)
+                if row and row.parent:
+                    content = row.knowledge if name == KNOWLEDGE else row.memory
+                else:
+                    location = self.store.paths[row.id] if row and self.store else folder
+                    path = self.memory_path(location, name)
+                    if not path.is_file():
+                        continue
+                    if sources is not None:
+                        sources.append(path)
+                    content = self.read(path)
+                if content:
+                    category = "knowledge" if name == KNOWLEDGE else "memory"
+                    blocks.append(f"[{self.context_label(folder, category, current)}]\n{content}")
         return "\n\n".join(blocks)
 
     def task_ownership(self, task: Path, local: Scope | None = None) -> tuple[Kind, list[str]]:
+        if record := self.record(task):
+            scope = local or record.scope
+            return scope.kind or "task", list(scope.packages or [])
         if self.ticket_file(task).exists() or self.ticket_file(task).is_symlink():
             self.task_description(task)
         if ((local is None or local.kind is None) and ((task / DESCRIPTION).is_file() or self.ticket_file(task).is_file())
@@ -707,12 +897,12 @@ class Workspace:
             else:
                 continue
             kind = scope.kind or kind
-            if kind == "ops":
+            if kind in ROOT_SPECIALISTS:
                 packages = []
             if scope.packages is not None:
                 packages = scope.packages
-            if kind == "ops" and packages:
-                raise ValueError("Ops workers take a goal without package ownership")
+            if kind in ROOT_SPECIALISTS and packages:
+                raise ValueError("Project-wide specialists take a goal without package ownership")
         owner = self.storage_owner(chain[0])
         if kind in {"domain", "code", "reader"} and not packages and owner != self.root:
             packages = [str(owner.relative_to(self.root))]
@@ -725,7 +915,7 @@ class Workspace:
         if kind in {"domain", "code", "reader"} and packages:
             agents = self.allowed_agents(self.package(packages[0]))
         else:
-            base = self.root / TASKS if kind == "ops" else self.top_task(task).parent
+            base = self.root / TASKS if kind in ROOT_SPECIALISTS else self.top_task(task).parent
             agents = local.agents if local.agents is not None else self.allowed_agents(base)
         return kind, packages, agents
 
@@ -764,7 +954,7 @@ class Workspace:
     def context(self, task: Path, *, include_ticket_requirements: bool = True) -> Context:
         task_dirs = self.task_chain(task)
         owner = self.storage_owner(task_dirs[0])
-        local = self.task_scope(task) if (task / CONFIG).is_file() else Scope()
+        local = self.task_scope(task) if self.record(task) or (task / CONFIG).is_file() else Scope()
         kind, packages, agents = self.task_settings(task, local)
         domains = [self.package(name) for name in packages]
         if len(set(domains)) != len(domains):
@@ -797,15 +987,21 @@ class Workspace:
             if standards.is_file():
                 sources.append(standards)
                 role_guidance = self.read(standards)
-        if kind == "ops":
-            from agentoon.ops import Operations
+        if kind in ROOT_SPECIALISTS:
+            scope_owner = self.checked(Path(".agentoon", kind))
+            if kind == "ops":
+                from agentoon.ops import Operations
 
-            scope_owner = self.checked(Path(".agentoon/ops"))
-            role_guidance = Operations.guidance(sources)
+                role_guidance = Operations.guidance(sources)
+            else:
+                from agentoon.instructions import Instructions
+
+                role_guidance = Instructions.design_skills() if kind == "ux" else Instructions.browser_tools(self.root)
         knowledge = ""
         recent = ""
         if kind == "reader":
             scope_owner = domains[0]
+            knowledge = self.notes(self.ancestry(domains[0])[1:], (KNOWLEDGE,), sources)
         elif kind in {"domain", "code"} and domains:
             scope_owner = domains[0]
             knowledge = self.notes(self.ancestry(domains[0])[1:], (KNOWLEDGE,), sources)
@@ -816,16 +1012,16 @@ class Workspace:
             knowledge = self.notes(self.ancestry(domain)[1:], (KNOWLEDGE,), sources)
             if self.request_storage(task_dirs[0]):
                 recent = self.notes(self.ancestry(domain), (MEMORY,), sources)
-        elif kind == "ops":
+        elif kind in ROOT_SPECIALISTS:
             knowledge = self.notes([scope_owner], (KNOWLEDGE, MEMORY), sources)
-        isolated = kind in {"ops", "reader"}
+        isolated = kind in ROOT_SPECIALISTS or kind == "reader"
         shared = [task_dirs[0]]
         if kind in {"domain", "task"} and self.request_storage(task_dirs[0]):
             shared.extend(self.requester_chain(task))
-        shared_notes = "" if isolated else self.notes(shared, (KNOWLEDGE, MEMORY), sources)
+        shared_notes = "" if isolated else self.notes(shared, (KNOWLEDGE, MEMORY), sources, current=task)
         scopes = [task] if isolated else task_dirs[1:]
-        task_notes = self.notes(scopes, (KNOWLEDGE, MEMORY))
-        goal = self.read(task / GOAL) if (task / GOAL).is_file() else ""
+        task_notes = self.notes(scopes, (KNOWLEDGE, MEMORY), current=task)
+        goal = self.read(task / GOAL) if self.record(task) or (task / GOAL).is_file() else ""
         for folder in scopes:
             plan, body = self.task_description(folder)
             if not plan:
@@ -835,8 +1031,7 @@ class Workspace:
                 goal = brief
             content = notes
             if content and content != goal and (folder != task or include_ticket_requirements):
-                source = self.ticket_file(folder).name if self.ticket_file(folder).is_file() else DESCRIPTION
-                task_notes += f"\n\n[{folder.relative_to(self.root)}/{source}]\n{content}"
+                task_notes += f"\n\n[{self.context_label(folder, 'requirements', task)}]\n{content}"
         if not goal:
             raise ValueError(f"Empty goal in {task}")
         owners = [scope_owner, *sorted(domains)] if kind == "task" else [scope_owner]

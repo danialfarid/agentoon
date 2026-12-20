@@ -6,7 +6,6 @@ import json
 import os
 import shlex
 import sys
-import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,26 +30,6 @@ from agentoon.workspace import SESSION, DomainSession, Workspace
 
 class Providers:
     @staticmethod
-    def codex_browser_options(tools: CodeTools | None) -> list[str]:
-        disabled = ["--disable", "plugins", "--disable", "in_app_browser"]
-        if not tools or not tools.browser_role:
-            return disabled
-        path = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "config.toml"
-        if not path.is_file():
-            return disabled
-        with path.open("rb") as source:
-            config = tomllib.load(source)
-        plugins = config.get("plugins", {})
-        browser = "unified-computer-use@openai-bundled"
-        if not plugins.get(browser, {}).get("enabled") or any(
-            config.get("features", {}).get(name) is False for name in ("plugins", "computer_use", "in_app_browser")
-        ):
-            return disabled
-        selected = [f"{json.dumps(name)}={{enabled={str(name == browser).lower()}}}"
-                    for name, settings in plugins.items() if settings.get("enabled")]
-        return ["-c", "plugins={" + ",".join(selected) + "}"]
-
-    @staticmethod
     def arguments(route: Route, write: bool, tools: CodeTools | None = None, native_memory: bool = False,
                   endpoint: str | None = None, *, original: bool = False) -> list[str]:
         base = [] if original else PermissionPrompt.base_arguments(route.provider)
@@ -59,13 +38,17 @@ class Providers:
             allowed = "Read,Grep,Glob,Edit,Write,Bash" if write else "Read,Grep,Glob"
             if tools is None or tools.mcp_only:
                 allowed = ""
+            if tools and tools.browser_role:
+                allowed = "Read,Grep,Glob,Bash,WebSearch,WebFetch"
             isolation = ["--safe-mode"]
             if extensions or native_memory or endpoint:
                 settings = {"autoMemoryEnabled": native_memory, "claudeMdExcludes": [
                     "**/CLAUDE.md", "**/CLAUDE.local.md", "**/.claude/rules/**"]}
                 if endpoint:
                     settings["env"] = {"ANTHROPIC_BASE_URL": endpoint}
-                isolation = ["--setting-sources", "", "--disable-slash-commands", "--settings", json.dumps(settings)]
+                sources = ["--setting-sources", "user"] if tools and tools.design_role else [
+                    "--setting-sources", "", "--disable-slash-commands"]
+                isolation = [*sources, "--settings", json.dumps(settings)]
             effort = [] if route.effort == "default" else ["--effort", route.effort]
             return [*isolation, *base, "--strict-mcp-config", "--tools", allowed, *effort, *extensions]
 
@@ -75,16 +58,11 @@ class Providers:
         if route.effort != "default":
             arguments.extend(["-c", f'model_reasoning_effort="{route.effort}"'])
         arguments.extend(base)
-        if tools is None or tools.mcp_only:
-            arguments.extend(["--disable", "shell_tool"])
-        elif not write:
+        if not write and tools and not tools.mcp_only:
             arguments.extend(["-c", 'approval_policy="never"'])
         arguments.extend(["--enable" if native_memory else "--disable", "memories"])
         for flag in ("use_memories", "generate_memories"):
             arguments.extend(["-c", f"memories.{flag}={str(native_memory).lower()}"])
-        arguments.extend(Providers.codex_browser_options(tools))
-        for feature in ("apps", "multi_agent"):
-            arguments.extend(["--disable", feature])
         proxy = endpoint or PromptTrace.codex_proxy()
         if proxy:
             arguments.extend(Providers.codex_proxy_arguments(proxy))
@@ -116,7 +94,7 @@ class Providers:
                 command.append("--no-session-persistence")
             return command + options
         mode = ("danger-full-access" if full_access else "workspace-write") if write else "read-only"
-        command = ["codex", "exec", "--ignore-user-config", "--skip-git-repo-check",
+        command = ["codex", "exec", "--skip-git-repo-check",
                    "--color", "never", "--sandbox", mode, *options]
         if session:
             command.append("--json")

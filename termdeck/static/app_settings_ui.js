@@ -458,6 +458,21 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
+  fontSampleLabel(definition) {
+    if (!this.agentoonDesktop) return definition.label;
+    const labels = {
+      sidebar_font_size: "Request list",
+      project_font_size: "Project / domain",
+      terminal_icon_size: "Role icons",
+      terminal_font_size: "Transcript",
+      ui_font_size: "Status / metadata",
+      system_font_size: "Menus / dialogs",
+      code_font_size: "Code / prompt editor",
+    };
+    return labels[definition.key] || definition.label;
+  },
+
+
   renderFontSampleList() {
     const list = this.$("font-samples-list");
     if (!list) return;
@@ -470,7 +485,7 @@ Object.assign(TermdeckApp.prototype, {
       button.dataset.key = definition.key;
       button.setAttribute("role", "option");
       const label = document.createElement("span");
-      label.textContent = definition.label;
+      label.textContent = this.fontSampleLabel(definition);
       const value = document.createElement("span");
       value.className = "font-samples-list-value";
       value.textContent = `${Math.round(Number(this.settings[definition.key]) || SETTINGS_DEFAULTS[definition.key])}px`;
@@ -514,7 +529,7 @@ Object.assign(TermdeckApp.prototype, {
   refreshFontSampleEditor() {
     const definition = this.selectedFontSampleDefinition();
     const value = Math.round(Number(this.settings[definition.key]) || SETTINGS_DEFAULTS[definition.key]);
-    this.$("font-samples-selection-label").textContent = definition.label;
+    this.$("font-samples-selection-label").textContent = this.fontSampleLabel(definition);
     this.$("font-samples-selection-value").textContent = `${value}px`;
     this.$("font-samples-range").value = String(value);
     const preview = this.$("font-samples-preview");
@@ -554,15 +569,37 @@ Object.assign(TermdeckApp.prototype, {
       diff_font_size: '<section class="font-sample-stage font-sample-diff"><pre><div class="removed">− old_feature = cache.final_value</div><div class="added">+ feature = cache.point_in_time_value</div></pre></section>',
       tree_font_size: '<section class="font-sample-stage font-sample-tree"><div class="folder"><span class="codicon codicon-folder-opened"></span>trainer</div><div class="child"><span class="codicon codicon-file-code"></span><span class="match">model_<mark>config</mark>.py</span></div><div class="child"><span class="codicon codicon-file"></span>features.py</div></section>',
     };
+    if (this.agentoonDesktop) {
+      Object.assign(samples, {
+        sidebar_font_size: '<section class="font-sample-stage font-sample-terminal-list"><div class="font-sample-terminal-group"><span class="codicon codicon-chevron-down"></span><strong>Active</strong></div><div class="font-sample-terminal-row"><span class="at-role-icon"></span><span><small>data</small> Review feature cache</span></div></section>',
+        project_font_size: '<section class="font-sample-stage"><div class="font-sample-project">stock-intraday</div><div class="font-sample-project">data</div></section>',
+        terminal_font_size: '<section class="font-sample-stage font-sample-terminal at-font-sample-transcript"><div><span class="prompt">›</span><p>Review the current feature cache.</p></div><div><span class="assistant">•</span><p>Working through the source files…</p></div></section>',
+        ui_font_size: '<section class="font-sample-stage font-sample-status"><div class="font-sample-status-row"><span>Review feature cache</span><span>2/3</span></div><div class="font-sample-status-row"><span>30M $0.43</span><span>4m</span></div></section>',
+        system_font_size: '<section class="font-sample-stage font-sample-menu"><div><span class="codicon codicon-info"></span>Info</div><div><span class="codicon codicon-debug-stop"></span>Stop all</div><div><span class="codicon codicon-check"></span>Mark done</div></section>',
+      });
+    }
     preview.innerHTML = samples[key] || "";
+    const roleIcon = preview.querySelector(".at-role-icon");
+    const identity = window.ATRequestIdentity;
+    if (roleIcon && identity) identity.icon(roleIcon, identity.describe({kind: "task"}));
   },
 
 
   terminalIconSampleStage() {
-    // The preview shows the real provider marks, built by the same renderer as the
-    // sidebar rows, so the size being adjusted is the size those marks get.
+    // Use the same icon renderer as the sidebar.
     const stage = document.createElement("section");
     stage.className = "font-sample-stage font-sample-icons";
+    const identity = window.ATRequestIdentity;
+    if (this.agentoonDesktop && identity) {
+      for (const kind of ["task", "reader", "code", "browser", "ops"]) {
+        const icon = document.createElement("span");
+        icon.className = "at-role-icon";
+        icon.setAttribute("role", "img");
+        identity.icon(icon, identity.describe({kind}));
+        stage.appendChild(icon);
+      }
+      return stage;
+    }
     const kinds = Object.keys(this.agentSpecs || {}).filter((kind) => kind !== "none");
     for (const kind of [...kinds, "none"]) {
       stage.appendChild(this.terminalTypeIcon({ agent_kind: kind }));
@@ -597,13 +634,30 @@ Object.assign(TermdeckApp.prototype, {
     pop.appendChild(this.buildThemeSelectRow());
     pop.appendChild(this.buildRemoteAccessRow());
     pop.appendChild(this.buildLanAccessRow());
-    pop.appendChild(this.buildTerminalIconSettingsRow());
+    if (this.agentoonDesktop) {
+      const projectSettings = window.AT?.app === this ? window.AT.settings : null;
+      if (projectSettings?.project) {
+        const row = this.buildActionRow("Project prompts", "open", () => {
+          pop.classList.add("hidden");
+          projectSettings.prompts();
+        });
+        row.querySelector("button").setAttribute("aria-label", "Project prompts");
+        pop.appendChild(row);
+      }
+    } else pop.appendChild(this.buildTerminalIconSettingsRow());
     if (!this.touchMobileLayoutEnabled()) pop.appendChild(this.buildFontSizeEditRow());
     if (this.lspClient) pop.appendChild(this.lspClient.buildSettingsSection(anchor));
-    // The readout is the entry point to the maintenance menu, so hiding it hides both.
-    pop.appendChild(this.buildToggleRow("Resource monitor & maintenance",
-      () => (this.settings.show_stats ? "shown" : "hidden"),
-      () => { this.settings.show_stats = !this.settings.show_stats; }));
+    if (this.agentoonDesktop) {
+      pop.appendChild(this.buildActionRow("Resource monitor & maintenance", "open", () => {
+        pop.classList.add("hidden");
+        this.openStatsMaintenanceMenu(anchor);
+      }));
+    } else {
+      pop.appendChild(this.buildToggleRow("Resource monitor & maintenance",
+        () => (this.settings.show_stats ? "shown" : "hidden"),
+        () => { this.settings.show_stats = !this.settings.show_stats; },
+        () => { if (this.settings.show_stats) void this.pollStats(); }));
+    }
     // One switch drives both notification kinds (attention + finished runs); the two
     // underlying settings keys stay separate because the server-side notifier reads them.
     const agentNotificationsEnabled = () =>
@@ -618,7 +672,7 @@ Object.assign(TermdeckApp.prototype, {
       }));
     // Still stored under its old name: the switch once gave spawned agents a curl guide, and now
     // gives them the MCP tools (and the guide only to agents that cannot take those).
-    pop.appendChild(this.buildToggleRow("TermDeck MCP for spawned agents",
+    if (!this.agentoonDesktop) pop.appendChild(this.buildToggleRow("TermDeck MCP for spawned agents",
       () => (this.settings.agent_api_instructions_enabled !== false ? "on" : "off"),
       () => { this.settings.agent_api_instructions_enabled = this.settings.agent_api_instructions_enabled === false; }));
     pop.appendChild(this.buildToggleRow("Retry Codex capacity errors (exponential backoff)",
@@ -630,14 +684,15 @@ Object.assign(TermdeckApp.prototype, {
     pop.appendChild(this.buildToggleRow("WebGL renderer (this browser, reload)",
       () => (this.standardTallWebglEnabled() ? "on" : "off"),
       () => { this.setBrowserBooleanSetting(BROWSER_TALL_WEBGL_KEY, !this.standardTallWebglEnabled()); }, null, false));
-    pop.appendChild(this.buildActionRow("Export settings", "download",
+    pop.appendChild(this.buildActionRow(this.agentoonDesktop ? "Export desktop settings" : "Export settings", "download",
       () => { pop.classList.add("hidden"); this.exportSettings(); }));
     const versionRow = document.createElement("div");
     versionRow.id = "settings-version-row";
     versionRow.className = "settings-row";
     const version = document.createElement("span");
     version.id = "settings-version";
-    version.textContent = this.runningVersion ? `TermDeck ${this.runningVersion}` : "TermDeck · checking version…";
+    const product = this.agentoonDesktop ? "Agentoon" : "TermDeck";
+    version.textContent = this.runningVersion ? `${product} ${this.runningVersion}` : `${product} · checking version…`;
     const checkUpdates = document.createElement("button");
     checkUpdates.id = "settings-check-updates";
     checkUpdates.type = "button";
@@ -2099,6 +2154,25 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
+  showFileLoading(key, entry) {
+    const host = this.$("file-loading");
+    if (!host) return;
+    this.$("file-loading-name").textContent = `Loading ${entry.name || entry.path}…`;
+    host.dataset.fileKey = key;
+    host.classList.remove("hidden");
+  },
+
+
+  // Only the activation that put the cover up takes it down: a slower load of an earlier file finishing
+  // late must not uncover the editor while the current one is still loading.
+  hideFileLoading(key) {
+    const host = this.$("file-loading");
+    if (!host || host.dataset.fileKey !== key) return;
+    host.dataset.fileKey = "";
+    host.classList.add("hidden");
+  },
+
+
   hideFileUnavailable() {
     const host = this.$("file-unavailable");
     if (!host) return;
@@ -2509,6 +2583,8 @@ Object.assign(TermdeckApp.prototype, {
     // entirely rather than asked to read a file it would only refuse as binary.
     if (this.mediaFileKind(entry)) {
       this.hideFileUnavailable();
+      // Media shows at once, so a cover still up for a text file being loaded before it comes down.
+      this.hideFileLoading(this.$("file-loading")?.dataset.fileKey || "");
       this.syncMarkdownFileView();
       this.showMediaFileView(entry);
       this.renderList();
@@ -2519,6 +2595,9 @@ Object.assign(TermdeckApp.prototype, {
       return;
     }
     this.hideMediaFileView();
+    // The editor still holds the previous file until setModel below, after Monaco's first load and a disk
+    // read; covering it meanwhile stops that file showing under this one's tab.
+    if (activeFileChanged || !entry.model) this.showFileLoading(key, entry);
     await this.monacoReady;
     if (!entry.model || !entry.dirty) {
       const loaded = await this.refreshFileModelFromDisk(entry);
@@ -2527,6 +2606,7 @@ Object.assign(TermdeckApp.prototype, {
       // the common way in) looked like the tab simply refused to switch.
       if (!loaded && !entry.model) {
         if (this.activeFileKey === key) this.showFileUnavailable(key, entry);
+        this.hideFileLoading(key);
         return;
       }
     }
@@ -2549,7 +2629,10 @@ Object.assign(TermdeckApp.prototype, {
       if (entry.viewState) this.editor.restoreViewState(entry.viewState);
     }
     await this.restoreFileFindState(entry, key);
-    if (this.activeFileKey !== key || this.editor.getModel() !== entry.model) return;
+    if (this.activeFileKey !== key || this.editor.getModel() !== entry.model) {
+      if (this.activeFileKey === key) this.hideFileLoading(key);
+      return;
+    }
     this.fileFindOwner = entry;
     this.editor.focus();
     void this.loadActiveFileGitHunks();
@@ -2559,6 +2642,7 @@ Object.assign(TermdeckApp.prototype, {
     // After the model, not with the rest of the chrome above: the reading view renders the model's text,
     // and until setModel has run there is nothing to render.
     this.syncMarkdownFileView();
+    this.hideFileLoading(key);
     void this.renderSecondaryEditor(true);
     if (activeFileChanged && options.revealInTree !== false && this.sideView === "project") {
       await this.revealActiveFile({ switchToProject: false, switchExplorerMode: false });
@@ -2925,6 +3009,62 @@ Object.assign(TermdeckApp.prototype, {
   },
 
 
+  // Paths wrapped inside a table cell. Codex draws tables, and a long path in a cell carries on in the
+  // same cell on the next row with the other columns beside it, so neither row is a wrapped row. Each
+  // half was a link of its own: the folder half opened a directory, and the rest a file of that name in
+  // the terminal's own folder. A path that stops mid-row on "-", "_", "/" or ".", or inside an open
+  // "(", carries on with the word that starts the same cell on the next row.
+  terminalCellWrappedPaths(buffer, targetIndex) {
+    const rowText = (index) => buffer.getLine(index)?.translateToString(true) || "";
+    const cellStartOf = (text, at) => {
+      let column = at;
+      while (column > 0) {
+        const previous = text[column - 1];
+        if ("│┃║|".includes(previous) || (previous === " " && text[column - 2] === " ")) break;
+        column -= 1;
+      }
+      while (column < at && text[column] === " ") column += 1;
+      return column;
+    };
+    const wholePath = new RegExp(`^(?:${PATH_LINK_RE.source})`);
+    const found = [];
+    for (let index = Math.max(0, targetIndex - 3); index <= targetIndex; index += 1) {
+      const text = rowText(index);
+      for (const match of text.matchAll(CELL_PATH_FRAGMENT_RE)) {
+        const cellStart = cellStartOf(text, match.index);
+        const cellEnd = match.index + match[0].length;
+        const pieces = [{ index, from: match.index, to: cellEnd }];
+        let joined = match[0];
+        let carriesOn = /[-_./]$/.test(joined) || text[match.index - 1] === "(";
+        while (carriesOn && pieces.length < 4) {
+          const next = rowText(pieces.at(-1).index + 1);
+          const offset = next.slice(cellStart, cellEnd).search(/\S/);
+          if (offset < 0) break;
+          const from = cellStart + offset;
+          const word = next.slice(from).match(/^[\w@%+=.\/~-]+/)?.[0];
+          if (!word) break;
+          pieces.push({ index: pieces.at(-1).index + 1, from, to: from + word.length });
+          joined += word;
+          carriesOn = /[-_./]$/.test(word);
+        }
+        const path = joined.match(wholePath)?.[0];
+        if (pieces.length < 2 || !path || path.length <= match[0].length) continue;
+        // The whole path may end before the last piece does, at a ")" or a "," after it.
+        let left = path.length;
+        const ranges = [];
+        for (const piece of pieces) {
+          const take = Math.min(left, piece.to - piece.from);
+          if (take <= 0) break;
+          ranges.push({ index: piece.index, from: piece.from, to: piece.from + take });
+          left -= take;
+        }
+        if (ranges.some((range) => range.index === targetIndex)) found.push({ path, ranges });
+      }
+    }
+    return found;
+  },
+
+
   providePathLinks(term, sessionId, bufferLineNumber, callback) {
     const buffer = term.buffer.active;
     const targetIndex = bufferLineNumber - 1;
@@ -3020,8 +3160,22 @@ Object.assign(TermdeckApp.prototype, {
         }
       }
     }
-    links.push(...urls.links);
-    callback(links.length ? links : undefined);
+    const cellLinks = [];
+    for (const { path, ranges } of this.terminalCellWrappedPaths(buffer, targetIndex)) {
+      for (const range of ranges.filter((item) => item.index === targetIndex)) {
+        cellLinks.push({
+          range: { start: { x: range.from + 1, y: bufferLineNumber }, end: { x: range.to, y: bufferLineNumber } },
+          text: path,
+          activate: (event) => this.activateTerminalFileLink(event, sessionId, path),
+        });
+      }
+    }
+    // A half of a cell-wrapped path matched on its own is the wrong link, and goes.
+    const overlapsCellLink = (link) => cellLinks.some((cell) =>
+      link.range.start.x <= cell.range.end.x && link.range.end.x >= cell.range.start.x);
+    const pathLinks = links.filter((link) => !overlapsCellLink(link));
+    const allLinks = [...pathLinks, ...cellLinks, ...urls.links];
+    callback(allLinks.length ? allLinks : undefined);
   },
 
 
@@ -3101,8 +3255,10 @@ Object.assign(TermdeckApp.prototype, {
   openDetectedFileLinkExternally(fileLink) {
     const parsed = this.parseVscodeFileLink(fileLink?.linkText);
     if (!parsed) return false;
-    const session = this.session(fileLink.sessionId);
-    void this.openFileExternally(session?.cwd || this.worktreeRoot() || "~", parsed.path);
+    const location = this.sessionFileLinkLocation(fileLink.sessionId, parsed.path);
+    if (!location) return false;
+    const { root, path } = location;
+    void this.openFileExternally(root, path);
     return true;
   },
 
@@ -3169,29 +3325,48 @@ Object.assign(TermdeckApp.prototype, {
     if (!parsed) return;
     event.preventDefault();
     event.stopPropagation();
-    const session = this.session(fileLink.sessionId);
-    const root = session?.cwd || this.worktreeRoot() || "~";
+    const location = this.sessionFileLinkLocation(fileLink.sessionId, parsed.path);
+    if (!location) return;
+    const { root, path } = location;
     const menu = this.$("context-menu");
     menu.textContent = "";
     this.contextMenuTarget = { type: "file-link", sessionId: fileLink.sessionId, linkText: fileLink.linkText };
     this.addContextItem(menu, "Open", () => this.openFileFromLink(fileLink.sessionId, fileLink.linkText), "go-to-file");
-    this.addOpenFileExternallyContextItem(menu, root, parsed.path);
+    this.addOpenFileExternallyContextItem(menu, root, path);
     this.positionContextMenu(menu, event.clientX, event.clientY);
+  },
+
+
+  sessionFileLinkLocation(sessionId, path) {
+    const cwd = this.session(sessionId)?.cwd || this.worktreeRoot() || "~";
+    if (!/^(?:~\/|\/)/.test(path)) return { root: cwd, path };
+    const absolutePath = this.normalizedFileSystemPath(path);
+    const roots = [cwd, ...this.worktrees.map((worktree) => worktree.path), ...this.projects.map((project) => project.root)];
+    let root = "";
+    for (const candidate of roots) {
+      const normalized = this.normalizedFileSystemPath(candidate);
+      if (normalized.length > root.length && absolutePath.startsWith(`${normalized}/`)) root = normalized;
+    }
+    if (!root) root = this.containingDirectoryPath(absolutePath) || "/";
+    return { root, path: absolutePath.slice(root === "/" ? 1 : root.length + 1) };
   },
 
 
   openFileFromLink(sessionId, linkText) {
     const parsed = this.parseVscodeFileLink(linkText);
     if (!parsed) return;
-    const s = this.session(sessionId);
     const returnTo = String(sessionId || "").trim();
+    const location = this.sessionFileLinkLocation(sessionId, parsed.path);
+    if (!location) return;
+    const { root, path } = location;
     if (this.vscodeMode) {
-      this.postVscodeFileOpen(parsed.path, parsed.line, parsed.column, s ? s.cwd : "~");
+      const cwd = this.session(sessionId)?.cwd || root;
+      this.postVscodeFileOpen(parsed.path, parsed.line, parsed.column, cwd);
       return;
     }
     // A path printed by a terminal is a file to read, not a diff: name the file view so it opens under
     // /f/ rather than inheriting /g/ from whichever side tab was last used.
-    this.openFile(s ? s.cwd : "~", parsed.path, parsed.line, null, { returnTo, view: "project" });
+    this.openFile(root, path, parsed.line, null, { returnTo, view: "project" });
   },
 
 

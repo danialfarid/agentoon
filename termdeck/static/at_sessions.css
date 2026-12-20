@@ -13,6 +13,21 @@
 }
 
 .at-session-notice[hidden] { display: none; }
+.at-session-notice.loading {
+  justify-content: center;
+  color: var(--dim);
+  flex: 1;
+}
+.at-session-notice.loading::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: termdeck-report-spin .8s linear infinite;
+}
+.at-session-notice.loading + #history-body { display: none; }
 
 .at-session-menu {
   display: grid;
@@ -63,10 +78,12 @@
 
 [data-agentoon-desktop] #history-prompt-footer { color: var(--dim); font: calc(var(--ui-font-size) - 1px)/1.2 Menlo, monospace; }
 [data-agentoon-desktop] #history-prompt-footer #history-prompt-help { display: contents; }
-[data-agentoon-desktop] #history-prompt-footer #history-prompt-history-btn { order: 0; }
+/* As in TermDeck: key hint on the left, model and prompt history on the right. */
+[data-agentoon-desktop] #history-prompt-footer #history-prompt-help-text { order: 0; line-height: 19px; }
 [data-agentoon-desktop] #history-prompt-footer :is(.at-launch-picker, #history-model) { order: 1; }
-[data-agentoon-desktop] #history-prompt-footer #history-prompt-help-text { order: 2; line-height: 19px; }
-[data-agentoon-desktop] #history-prompt-footer #history-model { margin-left: 0; max-width: none; }
+[data-agentoon-desktop] #history-prompt-footer #history-prompt-history-btn { order: 2; }
+[data-agentoon-desktop] #history-prompt-footer #history-model { margin-left: auto; max-width: none; }
+[data-agentoon-desktop] #history-prompt-footer:has(#history-model.hidden) #history-prompt-history-btn { margin-left: auto; }
 [data-agentoon-desktop] #history-prompt-footer .at-launch-picker { flex-wrap: nowrap; padding: 0; gap: .4rem; font: inherit; color: var(--dim); }
 [data-agentoon-desktop] #history-prompt-footer .at-launch-picker select { min-height: 0; padding: 1px 2px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: inherit; font: inherit; }
 [data-agentoon-desktop] #history-prompt-footer .at-launch-picker select:hover,
@@ -77,3 +94,74 @@
   [data-agentoon-desktop] #history-prompt-footer .at-launch-picker { flex-wrap: wrap; justify-content: start; }
   [data-agentoon-desktop] #history-prompt-footer:has(.at-launch-picker:not([hidden])) #history-prompt-help { display: none; }
 }
+
+[data-agentoon-desktop] .at-history-title-row {
+  display: flex;
+  align-items: center;
+  gap: .4em;
+  min-width: 0;
+}
+[data-agentoon-desktop] .at-history-title-row > .at-role-icon {
+  display: inline-flex;
+  flex: none;
+  width: var(--at-role-icon-size);
+  height: var(--at-role-icon-size);
+  font-size: var(--at-role-icon-size);
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+[data-agentoon-desktop] .at-history-title-row > .at-role-icon[data-role="reader"] { color: var(--green, var(--accent)); }
+[data-agentoon-desktop] .at-history-title-row > .at-role-icon[data-role="code"] { color: var(--yellow, var(--accent)); }
+[data-agentoon-desktop] .at-history-title-row > .at-role-icon[data-role="ops"] { color: var(--purple, var(--accent)); }
+[data-agentoon-desktop] .at-history-title-row > [hidden] { display: none; }
+[data-agentoon-desktop] .at-history-domain {
+  max-width: 45%;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dim);
+  font-size: calc(var(--ui-font-size) - 1px);
+}
+[data-agentoon-desktop] .at-history-title-row #history-title { min-width: 0; }
+
+[data-agentoon-desktop] .at-font-sample-transcript {
+  font-family: "SF Mono", Menlo, monospace;
+  line-height: 1.28;
+}
+[data-agentoon-desktop] .at-font-sample-transcript > div {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+[data-agentoon-desktop] .at-font-sample-transcript > div + div { margin-top: 16px; }
+[data-agentoon-desktop] .at-font-sample-transcript p { margin: 0; overflow-wrap: anywhere; }
+[data-agentoon-desktop] .at-font-sample-transcript .prompt { color: var(--term-cyan); }
+[data-agentoon-desktop] .at-font-sample-transcript .assistant { color: var(--term-blue); }
+[data-agentoon-desktop] .at-font-sample-transcript .prompt + p {
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--term-cyan) 20%, var(--border));
+  border-left: 2px solid var(--term-cyan);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--term-cyan) 6%, var(--term-bg));
+}
+
+/* Launch settings get their own row above the key hint; the hint goes when the footer is narrow. */
+[data-agentoon-desktop] #history-prompt-footer:has(.at-launch-picker:not([hidden])) { flex-wrap: wrap; container-type: inline-size; }
+/* Two ids: outranks the footer's `:is(.at-launch-picker, #history-model) { order: 1 }`. */
+[data-agentoon-desktop] #history-prompt-wrap #history-prompt-footer .at-launch-picker:not([hidden]) { order: -1; flex: 1 0 100%; flex-wrap: wrap; row-gap: 2px; justify-content: flex-end; }
+@container (max-width: 520px) {
+  [data-agentoon-desktop] #history-prompt-footer #history-prompt-help-text { display: none; }
+}
+
+/* Second header line: state · role · model effort · tokens $ · last activity. */
+[data-agentoon-desktop] .at-history-meta {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--dim); font: calc(var(--ui-font-size) - 1px)/1.2 Menlo, monospace; text-transform: none;
+}
+[data-agentoon-desktop] .at-history-meta[hidden] { display: none; }
+[data-agentoon-desktop] .at-history-title-row.at-not-started > .at-role-icon { opacity: .55; }
+[data-agentoon-desktop] .at-history-title-row.at-not-started > .at-role-icon svg { stroke-dasharray: 2 1.6; }

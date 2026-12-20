@@ -142,7 +142,8 @@ class ProjectMap:
             children[folder] = []
             row = {**metadata, "name": self.workspace.task_name(folder), "description": self.workspace.description(folder),
                    "owner": str(self.workspace.storage_owner(base).relative_to(root)), "kind": kind, "status": status,
-                   "file": str(folder.relative_to(root) / (self.workspace.ticket_file(folder).name if TICKET in files else DESCRIPTION if description else GOAL)),
+                   "file": str(self.workspace.stored(folder).relative_to(root)) if self.workspace.record(folder) else
+                   str(folder.relative_to(root) / (self.workspace.ticket_file(folder).name if TICKET in files else DESCRIPTION if description else GOAL)),
                    "subtasks": children[folder]}
             if Question.filename in files and (question := Question.load(self.workspace, folder)):
                 row["question"] = question.model_dump(exclude={"answer"})
