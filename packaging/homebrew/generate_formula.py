@@ -78,7 +78,9 @@ def generate(dist: Path, arm_report: Path, intel_report: Path) -> str:
   license "Apache-2.0"
 
   depends_on :macos
-  depends_on macos: :sequoia
+  on_macos do
+    depends_on macos: :sequoia
+  end
   depends_on "dtach"
   depends_on "python@{PYTHON}"
   depends_on "ripgrep"

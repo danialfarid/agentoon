@@ -19,6 +19,10 @@ A release is a stable `vX.Y.Z` tag on `main` in `danialfarid/agentoon`. The Pyth
 
 GitHub release assets are never overwritten. If publication fails partway through, inspect the existing GitHub and registry artifacts, then re-run failed jobs from the same workflow run. If a version already exists, verify the stored artifact matches the intended release before proceeding. Never move a published tag or overwrite the release with a different build. A corrected build requires a new version.
 
+## Formula corrections
+
+If Homebrew rejects a formula for an already published version, fix the generator on a branch matching that version. Run **Rebuild Homebrew formula** there with the original release run ID. It regenerates from that run's Python artifacts and native dependency reports. After both installation tests succeed, use the new formula artifact for the tap. Leave the published Python and npm files and tag unchanged.
+
 ## Local checks
 
 Use a clean checkout and disposable Python 3.13 environment with Node 24, `build` and `twine` installed. No provider credentials or desktop service are needed.
